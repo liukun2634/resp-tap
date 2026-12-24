@@ -1,0 +1,41 @@
+[workspace]
+members = [
+    "crates/resp-codec",
+    "crates/resp-analytics",
+    "crates/resp-tap",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/liukun2634/resp-tap"
+authors = ["liukun2634"]
+keywords = ["redis", "valkey", "resp", "proxy", "tui"]
+categories = ["command-line-utilities", "network-programming", "development-tools::debugging"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+bytes = "1.10"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+hdrhistogram = { version = "7.5", default-features = false }
+proptest = "1.6"
+rand = "0.9"
+ratatui = "0.29"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+resp-codec = { path = "crates/resp-codec" }
+resp-analytics = { path = "crates/resp-analytics" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

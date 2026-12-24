@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+*.jsonl
+*.profraw
+*.profdata
+.DS_Store
+Thumbs.db
