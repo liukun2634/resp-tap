@@ -576,5 +576,22 @@ mod tests {
             prop_assert!(acc.is_empty());
             prop_assert_eq!(decoded_lens, expected_lens);
         }
+
+        #[test]
+        fn prop_arbitrary_malformed_bytes_never_panic(
+            raw in prop::collection::vec(any::<u8>(), 0..256),
+            allow_inline in any::<bool>(),
+        ) {
+            let cfg = ScanConfig {
+                max_depth: 16,
+                max_frame_size: 4096,
+            };
+            // Must never panic or OOM on arbitrary adversarial network bytes.
+            let _ = scan_frame(&raw, allow_inline, &cfg);
+            let _ = parse_frame(&raw, allow_inline, &cfg);
+            let _ = extract_command_meta(&raw);
+            let _ = extract_error_kind(&raw);
+            let _ = redact_raw_command(&raw, true);
+        }
     }
 }

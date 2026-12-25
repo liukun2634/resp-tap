@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 
 use anyhow::{Context, Result};
+use flate2::read::GzDecoder;
 use resp_analytics::{
     AnalyticsConfig, AnalyticsEngine, AnalyticsSnapshot, TelemetryEvent, parse_monitor_line,
 };
@@ -10,7 +11,7 @@ use crate::cli::{AnalyzeArgs, OutputFormat};
 use crate::recorder::TrafficRecord;
 use crate::report::{render_markdown_report, render_table_report};
 
-/// Stream a JSONL traffic recording or `redis-cli MONITOR` log through [`AnalyticsEngine`].
+/// Stream a JSONL (`.jsonl` / `.jsonl.gz`) recording or `redis-cli MONITOR` log through [`AnalyticsEngine`].
 /// Pass `-` as the file path to read directly from stdin (e.g. `redis-cli MONITOR | resp-tap analyze - --from-monitor`).
 pub fn run_analyze(args: &AnalyzeArgs) -> Result<AnalyticsSnapshot> {
     let reader: Box<dyn BufRead> = if args.file.as_os_str() == "-" {
@@ -18,7 +19,16 @@ pub fn run_analyze(args: &AnalyzeArgs) -> Result<AnalyticsSnapshot> {
     } else {
         let file = File::open(&args.file)
             .with_context(|| format!("failed to open input file {}", args.file.display()))?;
-        Box::new(BufReader::with_capacity(64 * 1024, file))
+        let is_gzip = args
+            .file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
+        if is_gzip {
+            Box::new(BufReader::with_capacity(64 * 1024, GzDecoder::new(file)))
+        } else {
+            Box::new(BufReader::with_capacity(64 * 1024, file))
+        }
     };
 
     let cfg = AnalyticsConfig {

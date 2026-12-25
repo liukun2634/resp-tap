@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use resp_analytics::TelemetryEvent;
 use resp_codec::CommandTelemetry;
 use serde::{Deserialize, Serialize};
@@ -107,10 +109,21 @@ pub struct RecorderHandle {
 
 impl RecorderHandle {
     pub fn spawn(path: PathBuf) -> std::io::Result<Self> {
+        let is_gzip = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
         let file = File::create(&path)?;
         let (tx, mut rx) = mpsc::channel::<TrafficRecord>(32_768);
         let join = tokio::task::spawn_blocking(move || {
-            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            let mut writer: Box<dyn Write> = if is_gzip {
+                Box::new(BufWriter::with_capacity(
+                    64 * 1024,
+                    GzEncoder::new(file, Compression::fast()),
+                ))
+            } else {
+                Box::new(BufWriter::with_capacity(64 * 1024, file))
+            };
             let mut count = 0usize;
             while let Some(rec) = rx.blocking_recv() {
                 if let Ok(line) = serde_json::to_string(&rec) {

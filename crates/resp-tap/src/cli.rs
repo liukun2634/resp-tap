@@ -167,6 +167,10 @@ pub struct ReplayArgs {
     /// Skip mutating commands (SET/DEL/HSET/EVAL/etc.) for safe read-only replay
     #[arg(long, default_value_t = false)]
     pub read_only: bool,
+
+    /// Preserve per-client command ordering by grouping recorded commands by client_id
+    #[arg(long, default_value_t = false)]
+    pub preserve_clients: bool,
 }
 
 #[derive(Debug, Clone, Parser)]

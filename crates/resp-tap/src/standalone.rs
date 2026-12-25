@@ -22,12 +22,16 @@ struct PubSubEvent {
     payload: Bytes,
 }
 
+type StreamEntry = (Bytes, Vec<(Bytes, Bytes)>);
+
 #[derive(Debug, Clone)]
 enum Value {
     Str(Bytes),
     Hash(HashMap<Bytes, Bytes>),
     List(VecDeque<Bytes>),
     Set(HashSet<Bytes>),
+    ZSet(HashMap<Bytes, f64>),
+    Stream(Vec<StreamEntry>),
 }
 
 #[derive(Debug, Clone)]
@@ -1127,6 +1131,8 @@ fn execute_data_command(
                     Value::Hash(_) => b"hash",
                     Value::List(_) => b"list",
                     Value::Set(_) => b"set",
+                    Value::ZSet(_) => b"zset",
+                    Value::Stream(_) => b"stream",
                 },
             };
             RespFrame::SimpleString(Bytes::from_static(t))
@@ -1595,6 +1601,255 @@ fn execute_data_command(
                     _ => wrong_type(),
                 },
                 None => RespFrame::Integer(0),
+            }
+        }
+
+        // Sorted Sets
+        "ZADD" => {
+            if args.len() < 4 || !(args.len() - 2).is_multiple_of(2) {
+                return wrong_arity("zadd");
+            }
+            let zset = match db.get_live(&args[1]) {
+                Some(e) => match &mut e.value {
+                    Value::ZSet(z) => z,
+                    _ => return wrong_type(),
+                },
+                None => {
+                    db.data.insert(
+                        args[1].clone(),
+                        Entry {
+                            value: Value::ZSet(HashMap::new()),
+                            expires_at: None,
+                        },
+                    );
+                    match &mut db.data.get_mut(&args[1]).unwrap().value {
+                        Value::ZSet(z) => z,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            let mut added = 0i64;
+            let mut i = 2;
+            while i + 1 < args.len() {
+                let Ok(score) = std::str::from_utf8(&args[i]).unwrap_or("").parse::<f64>() else {
+                    return RespFrame::SimpleError(Bytes::from_static(
+                        b"ERR value is not a valid float",
+                    ));
+                };
+                if zset.insert(args[i + 1].clone(), score).is_none() {
+                    added += 1;
+                }
+                i += 2;
+            }
+            RespFrame::Integer(added)
+        }
+        "ZREM" => {
+            if args.len() < 3 {
+                return wrong_arity("zrem");
+            }
+            match db.get_live(&args[1]) {
+                Some(e) => match &mut e.value {
+                    Value::ZSet(z) => {
+                        let mut removed = 0i64;
+                        for m in &args[2..] {
+                            if z.remove(m).is_some() {
+                                removed += 1;
+                            }
+                        }
+                        RespFrame::Integer(removed)
+                    }
+                    _ => wrong_type(),
+                },
+                None => RespFrame::Integer(0),
+            }
+        }
+        "ZSCORE" => {
+            if args.len() < 3 {
+                return wrong_arity("zscore");
+            }
+            match db.get_live(&args[1]) {
+                Some(e) => match &e.value {
+                    Value::ZSet(z) => match z.get(&args[2]) {
+                        Some(&s) => {
+                            if ctx.resp3 {
+                                RespFrame::Double(s)
+                            } else {
+                                RespFrame::BulkString(Bytes::from(s.to_string()))
+                            }
+                        }
+                        None => RespFrame::Null,
+                    },
+                    _ => wrong_type(),
+                },
+                None => RespFrame::Null,
+            }
+        }
+        "ZCARD" => {
+            let Some(k) = args.get(1) else {
+                return wrong_arity("zcard");
+            };
+            match db.get_live(k) {
+                Some(e) => match &e.value {
+                    Value::ZSet(z) => RespFrame::Integer(z.len() as i64),
+                    _ => wrong_type(),
+                },
+                None => RespFrame::Integer(0),
+            }
+        }
+        "ZRANGE" | "ZREVRANGE" => {
+            if args.len() < 4 {
+                return wrong_arity(cmd);
+            }
+            let Ok(start) = std::str::from_utf8(&args[2]).unwrap_or("").parse::<i64>() else {
+                return RespFrame::SimpleError(Bytes::from_static(
+                    b"ERR value is not an integer or out of range",
+                ));
+            };
+            let Ok(stop) = std::str::from_utf8(&args[3]).unwrap_or("").parse::<i64>() else {
+                return RespFrame::SimpleError(Bytes::from_static(
+                    b"ERR value is not an integer or out of range",
+                ));
+            };
+            let withscores = args
+                .get(4)
+                .is_some_and(|a| a.eq_ignore_ascii_case(b"WITHSCORES"));
+            match db.get_live(&args[1]) {
+                Some(e) => match &e.value {
+                    Value::ZSet(z) => {
+                        let mut sorted: Vec<(&Bytes, f64)> =
+                            z.iter().map(|(m, &sc)| (m, sc)).collect();
+                        sorted.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+                        if cmd == "ZREVRANGE" {
+                            sorted.reverse();
+                        }
+                        let len = sorted.len() as i64;
+                        let s = if start < 0 {
+                            (len + start).max(0)
+                        } else {
+                            start
+                        };
+                        let e_idx = if stop < 0 {
+                            len + stop
+                        } else {
+                            stop.min(len - 1)
+                        };
+                        if s > e_idx || s >= len {
+                            return RespFrame::Array(Vec::new());
+                        }
+                        let mut out = Vec::new();
+                        for &(m, sc) in &sorted[s as usize..=e_idx as usize] {
+                            out.push(RespFrame::BulkString(m.clone()));
+                            if withscores {
+                                out.push(RespFrame::BulkString(Bytes::from(sc.to_string())));
+                            }
+                        }
+                        RespFrame::Array(out)
+                    }
+                    _ => wrong_type(),
+                },
+                None => RespFrame::Array(Vec::new()),
+            }
+        }
+        "ZRANK" => {
+            if args.len() < 3 {
+                return wrong_arity("zrank");
+            }
+            match db.get_live(&args[1]) {
+                Some(e) => match &e.value {
+                    Value::ZSet(z) => {
+                        let mut sorted: Vec<(&Bytes, f64)> =
+                            z.iter().map(|(m, &sc)| (m, sc)).collect();
+                        sorted.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+                        match sorted.iter().position(|(m, _)| *m == &args[2]) {
+                            Some(idx) => RespFrame::Integer(idx as i64),
+                            None => RespFrame::Null,
+                        }
+                    }
+                    _ => wrong_type(),
+                },
+                None => RespFrame::Null,
+            }
+        }
+
+        // Streams
+        "XADD" => {
+            if args.len() < 5 || !(args.len() - 3).is_multiple_of(2) {
+                return wrong_arity("xadd");
+            }
+            let stream = match db.get_live(&args[1]) {
+                Some(e) => match &mut e.value {
+                    Value::Stream(s) => s,
+                    _ => return wrong_type(),
+                },
+                None => {
+                    db.data.insert(
+                        args[1].clone(),
+                        Entry {
+                            value: Value::Stream(Vec::new()),
+                            expires_at: None,
+                        },
+                    );
+                    match &mut db.data.get_mut(&args[1]).unwrap().value {
+                        Value::Stream(s) => s,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            let id = if args[2].as_ref() == b"*" {
+                Bytes::from(format!("{}-{}", now_unix_us() / 1000, stream.len()))
+            } else {
+                args[2].clone()
+            };
+            let mut fields = Vec::new();
+            let mut i = 3;
+            while i + 1 < args.len() {
+                fields.push((args[i].clone(), args[i + 1].clone()));
+                i += 2;
+            }
+            stream.push((id.clone(), fields));
+            RespFrame::BulkString(id)
+        }
+        "XLEN" => {
+            let Some(k) = args.get(1) else {
+                return wrong_arity("xlen");
+            };
+            match db.get_live(k) {
+                Some(e) => match &e.value {
+                    Value::Stream(s) => RespFrame::Integer(s.len() as i64),
+                    _ => wrong_type(),
+                },
+                None => RespFrame::Integer(0),
+            }
+        }
+        "XRANGE" | "XREVRANGE" => {
+            if args.len() < 4 {
+                return wrong_arity(cmd);
+            }
+            match db.get_live(&args[1]) {
+                Some(e) => match &e.value {
+                    Value::Stream(s) => {
+                        let mut entries: Vec<RespFrame> = s
+                            .iter()
+                            .map(|(id, fields)| {
+                                let mut flat = Vec::with_capacity(fields.len() * 2);
+                                for (fk, fv) in fields {
+                                    flat.push(RespFrame::BulkString(fk.clone()));
+                                    flat.push(RespFrame::BulkString(fv.clone()));
+                                }
+                                RespFrame::Array(vec![
+                                    RespFrame::BulkString(id.clone()),
+                                    RespFrame::Array(flat),
+                                ])
+                            })
+                            .collect();
+                        if cmd == "XREVRANGE" {
+                            entries.reverse();
+                        }
+                        RespFrame::Array(entries)
+                    }
+                    _ => wrong_type(),
+                },
+                None => RespFrame::Array(Vec::new()),
             }
         }
 

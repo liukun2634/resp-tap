@@ -3,11 +3,20 @@ name = "resp-tap"
 description = "Zero-copy RESP2/RESP3 transparent diagnostic proxy, standalone dev server, recorder/replayer, analyzer, benchmark, and real-time TUI for Redis/Valkey/Dragonfly/Garnet"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.{ archive-format }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [[bin]]
 name = "resp-tap"
@@ -19,6 +28,7 @@ base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
 crossterm.workspace = true
+flate2.workspace = true
 hdrhistogram.workspace = true
 rand.workspace = true
 ratatui.workspace = true

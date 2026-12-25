@@ -4,6 +4,22 @@ All notable changes to `resp-tap` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-25
+
+First General Availability (GA) release with frozen SemVer public APIs, real-engine CI compatibility verification, and full cloud-native packaging.
+
+### Added
+- **Real Engine Compatibility Test Matrix in CI**: end-to-end tests (`real_engine_compat.rs`) verified against live Docker containers for **Redis 7**, **Valkey 8**, **Dragonfly**, and **Garnet** covering RESP2/RESP3, pipelining, `MULTI/EXEC`, Pub/Sub, cache hit/miss, `WRONGTYPE` errors, redacted `.jsonl.gz` recording, read-only client-affinity replay, and Prometheus `/metrics`.
+- **Transparent Gzip Compression (`.jsonl.gz`)**: pure-Rust `flate2` compression/decompression across `--record`, `analyze`, and `replay`.
+- **Client-Affinity Replay (`replay --preserve-clients`)**: groups recorded traffic by `client_id` to preserve real per-client session ordering and DB state during replay.
+- **Standalone Dev Server Data Structures**: added Sorted Sets (`ZADD`, `ZREM`, `ZSCORE`, `ZCARD`, `ZRANGE`, `ZREVRANGE`, `ZRANK`) and Streams (`XADD`, `XLEN`, `XRANGE`, `XREVRANGE`).
+- **Cloud-Native Sidecar & Observability Kit**:
+  - Multi-stage non-root Distroless `Dockerfile` published to `ghcr.io/liukun2634/resp-tap`.
+  - Ready-to-deploy Kubernetes Sidecar manifest (`deploy/k8s-sidecar.yaml`).
+  - Importable Grafana Dashboard (`deploy/grafana-dashboard.json`).
+- **Adversarial Codec Fuzzing**: added `proptest` malformed arbitrary byte fuzzing across `scan_frame`, `parse_frame`, `extract_command_meta`, `extract_error_kind`, and `redact_raw_command`.
+- **Distribution Polish**: declared MSRV (`rust-version = "1.88"`), added `cargo-binstall` metadata, GitHub Issue/PR templates, and cross-compiled Intel macOS releases directly on `macos-latest`.
+
 ## [0.2.0] - 2026-12-25
 
 ### Added

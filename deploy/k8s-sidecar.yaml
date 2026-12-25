@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-with-resp-tap-sidecar
+  labels:
+    app: my-service
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: my-service
+  template:
+    metadata:
+      labels:
+        app: my-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: app
+          image: your-org/your-app:latest
+          env:
+            # Point application at local resp-tap sidecar instead of remote Redis directly
+            - name: REDIS_URL
+              value: "redis://127.0.0.1:6380"
+        - name: resp-tap
+          image: ghcr.io/liukun2634/resp-tap:v1.0.0
+          args:
+            - proxy
+            - --listen=127.0.0.1:6380
+            - --upstream=redis.prod.svc.cluster.local:6379
+            - --upstream-tls
+            - --metrics-listen=0.0.0.0:9121
+            - --slow-ms=10
+            - --summary-interval=0
+            - --connect-timeout-ms=3000
+            - --idle-timeout-secs=300
+          ports:
+            - name: metrics
+              containerPort: 9121
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]

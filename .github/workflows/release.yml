@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   build:
@@ -24,7 +25,7 @@ jobs:
             target: aarch64-apple-darwin
             bin: resp-tap
             archive: tar.gz
-          - os: macos-15-intel
+          - os: macos-latest
             target: x86_64-apple-darwin
             bin: resp-tap
             archive: tar.gz
@@ -77,3 +78,23 @@ jobs:
         with:
           generate_release_notes: true
           files: dist/*
+
+  docker:
+    name: Publish GHCR Container Image
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push distroless image
+        shell: bash
+        run: |
+          IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          docker build -t "${IMAGE}:${GITHUB_REF_NAME}" -t "${IMAGE}:latest" .
+          docker push "${IMAGE}:${GITHUB_REF_NAME}"
+          docker push "${IMAGE}:latest"

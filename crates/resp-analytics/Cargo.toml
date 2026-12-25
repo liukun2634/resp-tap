@@ -3,6 +3,7 @@ name = "resp-analytics"
 description = "Bounded-memory Space-Saving Top-K hot keys, key pattern aggregation, big values, and HdrHistogram latency analytics for RESP traffic"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

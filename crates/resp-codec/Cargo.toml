@@ -3,6 +3,7 @@ name = "resp-codec"
 description = "Zero-copy Sans-IO RESP2/RESP3 frame scanner, parser, key normalizer, and protocol state machine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

@@ -1,0 +1,5 @@
+target/
+.git/
+*.jsonl
+*.jsonl.gz
+*.log

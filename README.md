@@ -63,15 +63,20 @@ flowchart LR
 
 ## Quickstart (Zero Docker Required)
 
-### Download prebuilt binary
+### Download prebuilt binary or container
 
-Download the latest archive (Linux, macOS Apple Silicon/Intel, Windows + `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/liukun2634/resp-tap/releases/latest), or build from source:
-
-```bash
-git clone https://github.com/liukun2634/resp-tap.git
-cd resp-tap
-cargo install --path crates/resp-tap
-```
+- **Prebuilt archives** (Linux x86_64, macOS Apple Silicon & Intel, Windows x86_64 + `SHA256SUMS.txt`): [GitHub Releases](https://github.com/liukun2634/resp-tap/releases/latest)
+- **Container image (Distroless non-root)**:
+  ```bash
+  docker run --rm -p 6380:6380 -p 9121:9121 ghcr.io/liukun2634/resp-tap:latest \
+    proxy --listen 0.0.0.0:6380 --upstream host.docker.internal:6379 --metrics-listen 0.0.0.0:9121
+  ```
+- **`cargo-binstall`** or **build from source**:
+  ```bash
+  git clone https://github.com/liukun2634/resp-tap.git
+  cd resp-tap
+  cargo install --path crates/resp-tap
+  ```
 
 ### 1. Try the TUI immediately with the embedded dev server
 
@@ -152,7 +157,7 @@ resp-tap proxy \
 
 ### Embedded Standalone Dev Server (`standalone`)
 
-Supports Strings, TTL/`EXPIRE`/`PSETEX`, Hashes, Lists, Sets, Pub/Sub (RESP2 & RESP3 `>` Push), `MULTI/EXEC/DISCARD`, `CLIENT REPLY ON|OFF|SKIP`, `HELLO 2|3`, `PING`, `INFO`, `SELECT`, `KEYS`, and `SCAN`:
+Supports Strings, TTL/`EXPIRE`/`PSETEX`, Hashes, Lists, Sets, Sorted Sets (`ZADD`/`ZRANGE`/`ZSCORE`/`ZRANK`), Streams (`XADD`/`XLEN`/`XRANGE`), Pub/Sub (RESP2 & RESP3 `>` Push), `MULTI/EXEC/DISCARD`, `CLIENT REPLY ON|OFF|SKIP`, `HELLO 2|3`, `PING`, `INFO`, `SELECT`, `KEYS`, and `SCAN`:
 
 ```bash
 resp-tap standalone --listen 127.0.0.1:6379 --tui
@@ -160,27 +165,33 @@ resp-tap standalone --listen 127.0.0.1:6379 --tui
 
 ### Traffic Replay (`replay`)
 
-Replay recorded `.jsonl` traffic against staging, Valkey, Dragonfly, or Garnet and compare P50/P95/P99 latency and error counts:
+Replay recorded `.jsonl` or `.jsonl.gz` traffic against staging, Valkey, Dragonfly, or Garnet and compare P50/P95/P99 latency and error counts:
 
 ```bash
-# Replay at original timing
-resp-tap replay traffic.jsonl --target 127.0.0.1:6379 --speed 1.0
+# Replay at original timing while preserving per-client session ordering & DB state
+resp-tap replay traffic.jsonl.gz --target 127.0.0.1:6379 --speed 1.0 --preserve-clients
 
 # Safe read-only stress replay across 8 concurrent connections (skips SET/DEL/HSET/EVAL/etc.)
-resp-tap replay traffic.jsonl --target 127.0.0.1:6379 --speed 0 --concurrency 8 --read-only
+resp-tap replay traffic.jsonl.gz --target 127.0.0.1:6379 --speed 0 --concurrency 8 --read-only
 ```
 
 ### Offline & Piped Analyzer (`analyze`)
 
-Modern, fast Rust successor to `redis-faina` supporting `resp-tap` `.jsonl` recordings, `redis-cli MONITOR` logs, and live `stdin` piping (`-`):
+Modern, fast Rust successor to `redis-faina` supporting `resp-tap` `.jsonl` / `.jsonl.gz` recordings, `redis-cli MONITOR` logs, and live `stdin` piping (`-`):
 
 ```bash
-# Analyze a resp-tap JSONL recording
-resp-tap analyze traffic.jsonl --format markdown --top 20
+# Analyze a compressed resp-tap JSONL recording
+resp-tap analyze traffic.jsonl.gz --format markdown --top 20
 
 # Analyze a redis-cli MONITOR dump or pipe directly from stdin
 redis-cli MONITOR | head -n 50000 | resp-tap analyze - --from-monitor --format table --top 20
 ```
+
+### Cloud-Native Sidecar & Grafana
+
+Ready-to-use deployment manifests are included in [`deploy/`](deploy/):
+- **Kubernetes Sidecar**: [`deploy/k8s-sidecar.yaml`](deploy/k8s-sidecar.yaml) (with `/healthz` probes, Prometheus annotations, and non-root read-only filesystem security context).
+- **Grafana Dashboard**: import [`deploy/grafana-dashboard.json`](deploy/grafana-dashboard.json) to visualize QPS, P50/P95/P99 latency, Cache Hit Rate %, RX/TX bandwidth, top commands, and Redis error prefixes (`WRONGTYPE`, `MOVED`, `ASK`, `OOM`).
 
 ### CI Regression Diff Gate (`diff`)
 

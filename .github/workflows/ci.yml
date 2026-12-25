@@ -29,3 +29,56 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Tests
         run: cargo test --workspace
+
+  real-engine-compat:
+    name: Real Engine Compat (${{ matrix.engine }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: Redis 7
+            image: redis:7-alpine
+            port: 6379
+            extra_args: ""
+          - engine: Valkey 8
+            image: valkey/valkey:8-alpine
+            port: 6379
+            extra_args: ""
+          - engine: Dragonfly
+            image: docker.dragonflydb.io/dragonflydb/dragonfly:latest
+            port: 6379
+            extra_args: "--ulimit memlock=-1"
+          - engine: Garnet
+            image: ghcr.io/microsoft/garnet:latest
+            port: 6379
+            extra_args: ""
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start ${{ matrix.engine }} container
+        run: |
+          docker run -d --name resp-engine -p 127.0.0.1:${{ matrix.port }}:${{ matrix.port }} ${{ matrix.extra_args }} ${{ matrix.image }}
+          for i in $(seq 1 30); do
+            if bash -c 'exec 3<>/dev/tcp/127.0.0.1/6379' 2>/dev/null; then
+              echo "${{ matrix.engine }} is ready"
+              break
+            fi
+            sleep 1
+          done
+      - name: Run real-engine compatibility test suite
+        env:
+          RESP_TAP_TEST_UPSTREAM: 127.0.0.1:6379
+        run: cargo test -p resp-tap --test real_engine_compat -- --ignored --nocapture
+      - name: Stop container
+        if: always()
+        run: docker rm -f resp-engine || true
+
+  docker-build:
+    name: Verify Distroless Docker Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build Docker image
+        run: docker build -t resp-tap:ci .

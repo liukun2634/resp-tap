@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| `0.2.x` | Yes |
-| `< 0.2.0` | Upgrade to latest `0.2.x` |
+| `1.0.x` | Yes |
+| `< 1.0.0` | Upgrade to latest `1.0.x` |
 
 ## Production Safety Notes
 

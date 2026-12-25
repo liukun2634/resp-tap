@@ -1,0 +1,105 @@
+{
+  "title": "resp-tap — RESP2/RESP3 Diagnostic Proxy",
+  "uid": "resp-tap-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Command Throughput (QPS)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "rate(resp_tap_commands_total[1m])",
+          "legendFormat": "Commands/sec"
+        },
+        {
+          "expr": "rate(resp_tap_errors_total[1m])",
+          "legendFormat": "Errors/sec"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Latency Percentiles (microseconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "resp_tap_latency_microseconds{quantile=\"0.5\"}",
+          "legendFormat": "P50 (us)"
+        },
+        {
+          "expr": "resp_tap_latency_microseconds{quantile=\"0.95\"}",
+          "legendFormat": "P95 (us)"
+        },
+        {
+          "expr": "resp_tap_latency_microseconds{quantile=\"0.99\"}",
+          "legendFormat": "P99 (us)"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Cache Hit Rate (%)",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "100 * sum(rate(resp_tap_cache_lookups_total{result=\"hit\"}[5m])) / clamp_min(sum(rate(resp_tap_cache_lookups_total[5m])), 1)"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Active Proxied Clients",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 8 },
+      "targets": [
+        { "expr": "resp_tap_active_clients" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Bandwidth RX / TX (bytes/sec)",
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "rate(resp_tap_bytes_total{direction=\"rx\"}[1m])",
+          "legendFormat": "RX bytes/s"
+        },
+        {
+          "expr": "rate(resp_tap_bytes_total{direction=\"tx\"}[1m])",
+          "legendFormat": "TX bytes/s"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Top Commands (ops/sec)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "targets": [
+        {
+          "expr": "topk(10, rate(resp_tap_command_total[1m]))",
+          "legendFormat": "{{cmd}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Errors by Redis Prefix (WRONGTYPE / MOVED / ASK / OOM)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "targets": [
+        {
+          "expr": "rate(resp_tap_error_kind_total[1m])",
+          "legendFormat": "{{kind}}"
+        }
+      ]
+    }
+  ]
+}

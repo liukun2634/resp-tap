@@ -361,6 +361,7 @@ async fn record_replay_analyze_and_reports_end_to_end() {
         speed: 0.0,
         concurrency: 2,
         read_only: false,
+        preserve_clients: false,
     })
     .await
     .unwrap();
@@ -625,6 +626,7 @@ async fn redacted_recording_readonly_replay_and_diff_regression_gate() {
         speed: 0.0,
         concurrency: 1,
         read_only: true,
+        preserve_clients: false,
     })
     .await
     .unwrap();
@@ -653,5 +655,122 @@ async fn redacted_recording_readonly_replay_and_diff_regression_gate() {
     assert_eq!(diff_out.regression_reasons.len(), 2);
     assert!(diff_out.rendered.contains("# resp-tap Report Diff"));
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn standalone_zset_stream_gzip_recording_and_preserve_clients_replay() {
+    let tmp_dir = std::env::temp_dir().join(format!("resp-tap-v100-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let gz_path = tmp_dir.join("session.jsonl.gz");
+
+    let srv1 = spawn_standalone("127.0.0.1:0", None).await.unwrap();
+    let recorder = RecorderHandle::spawn(gz_path.clone()).unwrap();
+    let mut cfg = ProxyConfig::simple("127.0.0.1:0".into(), srv1.addr.to_string());
+    cfg.capture_raw = true;
+    let proxy = spawn_proxy(cfg, Some(recorder.sender())).await.unwrap();
+
+    // Client 1 writes ZSet & Stream
+    let mut c1 = TcpStream::connect(proxy.addr()).await.unwrap();
+    let mut b1 = BytesMut::new();
+    c1.write_all(&encode_cmd(&[
+        "ZADD", "scores:1", "10.5", "alice", "25.0", "bob",
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(read_frame(&mut c1, &mut b1).await, RespFrame::Integer(2));
+
+    c1.write_all(&encode_cmd(&["ZRANGE", "scores:1", "0", "-1"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_frame(&mut c1, &mut b1).await,
+        RespFrame::Array(vec![
+            RespFrame::BulkString(Bytes::from_static(b"alice")),
+            RespFrame::BulkString(Bytes::from_static(b"bob")),
+        ])
+    );
+
+    c1.write_all(&encode_cmd(&["ZSCORE", "scores:1", "bob"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_frame(&mut c1, &mut b1).await,
+        RespFrame::BulkString(Bytes::from_static(b"25"))
+    );
+
+    c1.write_all(&encode_cmd(&["XADD", "events:1", "*", "k", "v"]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_frame(&mut c1, &mut b1).await,
+        RespFrame::BulkString(_)
+    ));
+
+    c1.write_all(&encode_cmd(&["XLEN", "events:1"]))
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut c1, &mut b1).await, RespFrame::Integer(1));
+
+    // Client 2 uses DB 2 sequentially
+    let mut c2 = TcpStream::connect(proxy.addr()).await.unwrap();
+    let mut b2 = BytesMut::new();
+    c2.write_all(&encode_cmd(&["SELECT", "2"])).await.unwrap();
+    let _ = read_frame(&mut c2, &mut b2).await;
+    c2.write_all(&encode_cmd(&["SET", "db2:k", "v2"]))
+        .await
+        .unwrap();
+    let _ = read_frame(&mut c2, &mut b2).await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    drop(c1);
+    drop(c2);
+    proxy.shutdown().await;
+    recorder.finish().await.unwrap();
+    srv1.shutdown().await;
+
+    // Verify compressed .jsonl.gz analyzes cleanly
+    let snap = run_analyze(&AnalyzeArgs {
+        file: gz_path.clone(),
+        from_monitor: false,
+        format: OutputFormat::Table,
+        top: 10,
+        slow_ms: 10.0,
+    })
+    .unwrap();
+    assert_eq!(snap.total_commands, 7);
+    assert_eq!(snap.clients.len(), 2);
+
+    // Replay with --preserve-clients into a fresh server and verify both DB0 ZSet and DB2 key exist
+    let srv2 = spawn_standalone("127.0.0.1:0", None).await.unwrap();
+    let rep = run_replay(&ReplayArgs {
+        file: gz_path,
+        target: srv2.addr.to_string(),
+        speed: 0.0,
+        concurrency: 2,
+        read_only: false,
+        preserve_clients: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(rep.total_replayed, 7);
+    assert_eq!(rep.replay_errors, 0);
+
+    let mut vc = TcpStream::connect(srv2.addr).await.unwrap();
+    let mut vb = BytesMut::new();
+    vc.write_all(&encode_cmd(&["ZCARD", "scores:1"]))
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut vc, &mut vb).await, RespFrame::Integer(2));
+    vc.write_all(&encode_cmd(&["SELECT", "2"])).await.unwrap();
+    let _ = read_frame(&mut vc, &mut vb).await;
+    vc.write_all(&encode_cmd(&["GET", "db2:k"])).await.unwrap();
+    assert_eq!(
+        read_frame(&mut vc, &mut vb).await,
+        RespFrame::BulkString(Bytes::from_static(b"v2"))
+    );
+
+    drop(vc);
+    srv2.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
