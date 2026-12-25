@@ -1,13 +1,18 @@
+#![forbid(unsafe_code)]
+
 pub mod command;
 pub mod error;
 pub mod frame;
 pub mod state;
 
-pub use command::{CommandCategory, CommandMeta, extract_command_meta, normalize_key_pattern};
+pub use command::{
+    ClientReplyMode, CommandCategory, CommandMeta, extract_command_meta, is_mutating_command,
+    normalize_key_pattern, redact_raw_command,
+};
 pub use error::CodecError;
 pub use frame::{
-    FrameKind, FrameSpan, RespFrame, ScanConfig, ScanStatus, extract_command_slices, parse_frame,
-    scan_frame,
+    FrameKind, FrameSpan, RespFrame, ScanConfig, ScanStatus, extract_command_slices,
+    extract_error_kind, parse_frame, scan_frame,
 };
 pub use state::{CommandTelemetry, ConnectionMode, ConnectionState, ServerEvent};
 
@@ -339,6 +344,151 @@ mod tests {
             st.on_server_frame(msg, smsg, 450),
             ServerEvent::PushMessage { .. }
         ));
+    }
+
+    #[test]
+    fn resp3_streamed_strings_and_aggregates_scan_and_parse() {
+        let cfg = ScanConfig::default();
+
+        let streamed_str = b"$?\r\n;4\r\nHell\r\n;7\r\no world\r\n;0\r\n";
+        for cut in 0..streamed_str.len() {
+            assert_eq!(
+                scan_frame(&streamed_str[..cut], false, &cfg).unwrap(),
+                ScanStatus::NeedMore
+            );
+        }
+        let (frame, len) = parse_frame(streamed_str, false, &cfg).unwrap().unwrap();
+        assert_eq!(len, streamed_str.len());
+        assert_eq!(
+            frame,
+            RespFrame::BulkString(Bytes::from_static(b"Hello world"))
+        );
+
+        let streamed_arr = b"*?\r\n:1\r\n+two\r\n.\r\n";
+        let (arr, alen) = parse_frame(streamed_arr, false, &cfg).unwrap().unwrap();
+        assert_eq!(alen, streamed_arr.len());
+        assert_eq!(
+            arr,
+            RespFrame::Array(vec![
+                RespFrame::Integer(1),
+                RespFrame::SimpleString(Bytes::from_static(b"two")),
+            ])
+        );
+
+        let streamed_map = b"%?\r\n+a\r\n:1\r\n+b\r\n:2\r\n.\r\n";
+        let (map, mlen) = parse_frame(streamed_map, false, &cfg).unwrap().unwrap();
+        assert_eq!(mlen, streamed_map.len());
+        assert!(matches!(map, RespFrame::Map(pairs) if pairs.len() == 2));
+    }
+
+    #[test]
+    fn client_reply_off_and_skip_preserve_pairing_and_hit_miss_error_kind() {
+        let cfg = ScanConfig::default();
+        let mut st = ConnectionState::new(9);
+
+        let reply_off = b"*3\r\n$6\r\nCLIENT\r\n$5\r\nREPLY\r\n$3\r\nOFF\r\n";
+        let set_suppressed = b"*3\r\n$3\r\nSET\r\n$3\r\nk:1\r\n$1\r\nv\r\n";
+        let reply_on = b"*3\r\n$6\r\nCLIENT\r\n$5\r\nREPLY\r\n$2\r\nON\r\n";
+        let reply_skip = b"*3\r\n$6\r\nCLIENT\r\n$5\r\nREPLY\r\n$4\r\nSKIP\r\n";
+        let get_hit = b"*2\r\n$3\r\nGET\r\n$3\r\nk:1\r\n";
+        let get_miss = b"*2\r\n$3\r\nGET\r\n$3\r\nk:2\r\n";
+        let moved_cmd = b"*2\r\n$3\r\nGET\r\n$3\r\nk:3\r\n";
+
+        for raw in [reply_off.as_slice(), set_suppressed.as_slice()] {
+            let ScanStatus::Complete(sp) = scan_frame(raw, true, &cfg).unwrap() else {
+                unreachable!()
+            };
+            st.on_client_frame(raw, sp, 10, false);
+        }
+        assert_eq!(st.in_flight_len(), 0);
+        assert_eq!(st.reply_mode(), ClientReplyMode::Off);
+
+        // CLIENT REPLY ON does expect +OK
+        let ScanStatus::Complete(sp_on) = scan_frame(reply_on, true, &cfg).unwrap() else {
+            unreachable!()
+        };
+        st.on_client_frame(reply_on, sp_on, 20, false);
+        assert_eq!(st.in_flight_len(), 1);
+
+        // CLIENT REPLY SKIP + 1 suppressed command
+        for raw in [reply_skip.as_slice(), set_suppressed.as_slice()] {
+            let ScanStatus::Complete(sp) = scan_frame(raw, true, &cfg).unwrap() else {
+                unreachable!()
+            };
+            st.on_client_frame(raw, sp, 25, false);
+        }
+        assert_eq!(st.in_flight_len(), 1);
+        assert_eq!(st.reply_mode(), ClientReplyMode::On);
+
+        // Now enqueue hit, miss, and MOVED error
+        for raw in [get_hit, get_miss, moved_cmd] {
+            let ScanStatus::Complete(sp) = scan_frame(raw, true, &cfg).unwrap() else {
+                unreachable!()
+            };
+            st.on_client_frame(raw, sp, 30, false);
+        }
+        assert_eq!(st.in_flight_len(), 4);
+
+        let ok = b"+OK\r\n";
+        let ScanStatus::Complete(sok) = scan_frame(ok, false, &cfg).unwrap() else {
+            unreachable!()
+        };
+        let ServerEvent::CommandCompleted(e0) = st.on_server_frame(ok, sok, 40) else {
+            panic!("expected CLIENT REPLY ON completion");
+        };
+        assert_eq!(e0.cmd, "CLIENT");
+
+        let val = b"$1\r\nv\r\n";
+        let ScanStatus::Complete(sv) = scan_frame(val, false, &cfg).unwrap() else {
+            unreachable!()
+        };
+        let ServerEvent::CommandCompleted(e1) = st.on_server_frame(val, sv, 50) else {
+            panic!("expected GET hit");
+        };
+        assert_eq!(e1.cache_hit, Some(true));
+
+        let nil = b"$-1\r\n";
+        let ScanStatus::Complete(sn) = scan_frame(nil, false, &cfg).unwrap() else {
+            unreachable!()
+        };
+        let ServerEvent::CommandCompleted(e2) = st.on_server_frame(nil, sn, 60) else {
+            panic!("expected GET miss");
+        };
+        assert_eq!(e2.cache_hit, Some(false));
+
+        let moved = b"-MOVED 3999 127.0.0.1:6381\r\n";
+        let ScanStatus::Complete(sm) = scan_frame(moved, false, &cfg).unwrap() else {
+            unreachable!()
+        };
+        let ServerEvent::CommandCompleted(e3) = st.on_server_frame(moved, sm, 70) else {
+            panic!("expected MOVED error");
+        };
+        assert!(e3.is_error);
+        assert_eq!(e3.error_kind.as_deref(), Some("MOVED"));
+        assert_eq!(e3.cache_hit, None);
+    }
+
+    #[test]
+    fn redact_scrubs_auth_credentials_and_write_values() {
+        let auth = b"*3\r\n$4\r\nAUTH\r\n$5\r\nadmin\r\n$11\r\nsupersecret\r\n";
+        let red_auth = redact_raw_command(auth, false);
+        let text = String::from_utf8_lossy(&red_auth);
+        assert!(!text.contains("supersecret"));
+        assert!(!text.contains("admin"));
+        assert!(text.contains("<REDACTED>"));
+
+        let set_cmd = b"*3\r\n$3\r\nSET\r\n$10\r\nuser:42:cc\r\n$16\r\n4111111111111111\r\n";
+        let red_set = redact_raw_command(set_cmd, true);
+        let set_text = String::from_utf8_lossy(&red_set);
+        assert!(set_text.contains("user:42:cc"));
+        assert!(!set_text.contains("4111111111111111"));
+        assert!(set_text.contains("<REDACTED>"));
+
+        assert!(!is_mutating_command("GET"));
+        assert!(!is_mutating_command("HGETALL"));
+        assert!(is_mutating_command("SET"));
+        assert!(is_mutating_command("DEL"));
+        assert!(is_mutating_command("EVAL"));
     }
 
     fn arb_simple_bytes() -> impl Strategy<Value = Bytes> {

@@ -22,6 +22,10 @@ pub struct TrafficRecord {
     pub resp_bytes: usize,
     pub latency_us: u64,
     pub is_error: bool,
+    #[serde(default)]
+    pub error_kind: Option<String>,
+    #[serde(default)]
+    pub cache_hit: Option<bool>,
     pub raw_cmd_b64: Option<String>,
 }
 
@@ -38,6 +42,8 @@ impl From<&CommandTelemetry> for TrafficRecord {
             resp_bytes: t.resp_bytes,
             latency_us: t.latency_us,
             is_error: t.is_error,
+            error_kind: t.error_kind.clone(),
+            cache_hit: t.cache_hit,
             raw_cmd_b64: t.raw_cmd.as_ref().map(|b| BASE64.encode(b)),
         }
     }
@@ -56,6 +62,8 @@ impl From<&TrafficRecord> for TelemetryEvent {
             resp_bytes: r.resp_bytes,
             latency_us: r.latency_us,
             is_error: r.is_error,
+            error_kind: r.error_kind.clone(),
+            cache_hit: r.cache_hit,
         }
     }
 }

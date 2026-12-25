@@ -55,6 +55,23 @@ pub fn render_table_report(snap: &AnalyticsSnapshot) -> String {
         format_us(snap.p99_us),
         format_us(snap.max_us)
     );
+    if let Some(hr) = snap.cache_hit_rate_pct {
+        let _ = writeln!(
+            out,
+            "Cache   : Hit Rate {:.1}% ({} hits / {} misses)",
+            hr, snap.cache_hits, snap.cache_misses
+        );
+    }
+    if !snap.error_kinds.is_empty() {
+        let kinds = snap
+            .error_kinds
+            .iter()
+            .take(8)
+            .map(|e| format!("{}={}", e.kind, e.count))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "Errors  : {kinds}");
+    }
 
     if !snap.commands.is_empty() {
         let _ = writeln!(out, "\n-- Top Commands --");
@@ -197,6 +214,22 @@ pub fn render_markdown_report(snap: &AnalyticsSnapshot) -> String {
         "| Dropped Telemetry Events | {} |",
         snap.dropped_events
     );
+    if let Some(hr) = snap.cache_hit_rate_pct {
+        let _ = writeln!(
+            out,
+            "| Cache Hit Rate | {:.1}% ({} hits / {} misses) |",
+            hr, snap.cache_hits, snap.cache_misses
+        );
+    }
+
+    if !snap.error_kinds.is_empty() {
+        let _ = writeln!(out, "\n## Error Breakdown\n");
+        let _ = writeln!(out, "| Error Kind | Count | Share |");
+        let _ = writeln!(out, "|---|---:|---:|");
+        for e in &snap.error_kinds {
+            let _ = writeln!(out, "| `{}` | {} | {:.1}% |", e.kind, e.count, e.share_pct);
+        }
+    }
 
     if !snap.commands.is_empty() {
         let _ = writeln!(out, "\n## Command Breakdown\n");

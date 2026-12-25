@@ -206,6 +206,7 @@ struct ClientCtx {
     db_index: usize,
     resp3: bool,
     name: Option<String>,
+    reply_mode: resp_codec::ClientReplyMode,
     in_multi: bool,
     multi_queue: Vec<Vec<Bytes>>,
     channels: HashSet<Bytes>,
@@ -231,6 +232,7 @@ async fn handle_client(
         db_index: 0,
         resp3: false,
         name: None,
+        reply_mode: resp_codec::ClientReplyMode::On,
         in_multi: false,
         multi_queue: Vec::new(),
         channels: HashSet::new(),
@@ -304,12 +306,25 @@ async fn handle_client(
                                     continue;
                                 }
                                 let before_write = write_buf.len();
+                                let prev_reply_mode = ctx.reply_mode;
                                 let (replies, close) = execute_command(&args, &mut ctx, &state);
                                 let is_error = replies.iter().any(|r| {
                                     matches!(r, RespFrame::SimpleError(_) | RespFrame::BlobError(_))
                                 });
-                                for reply in replies {
-                                    reply.encode_with_version(&mut write_buf, ctx.resp3);
+                                let suppress = match prev_reply_mode {
+                                    resp_codec::ClientReplyMode::Off => {
+                                        ctx.reply_mode != resp_codec::ClientReplyMode::On
+                                    }
+                                    resp_codec::ClientReplyMode::Skip => {
+                                        ctx.reply_mode = resp_codec::ClientReplyMode::On;
+                                        true
+                                    }
+                                    resp_codec::ClientReplyMode::On => false,
+                                };
+                                if !suppress {
+                                    for reply in replies {
+                                        reply.encode_with_version(&mut write_buf, ctx.resp3);
+                                    }
                                 }
                                 let resp_bytes = write_buf.len() - before_write;
                                 let latency_us = started.elapsed().as_micros() as u64;
@@ -329,6 +344,8 @@ async fn handle_client(
                                         resp_bytes,
                                         latency_us,
                                         is_error,
+                                        error_kind: if is_error { Some("ERR".into()) } else { None },
+                                        cache_hit: None,
                                     };
                                     if tx.try_send(ev).is_err() {
                                         state.dropped_events.fetch_add(1, Ordering::Relaxed);
@@ -558,6 +575,37 @@ fn execute_command(
                     None => (vec![RespFrame::Null], false),
                 },
                 "ID" => (vec![RespFrame::Integer(ctx.id as i64)], false),
+                "REPLY" => {
+                    let mode = args
+                        .get(2)
+                        .map(|b| String::from_utf8_lossy(b).to_ascii_uppercase())
+                        .unwrap_or_default();
+                    match mode.as_str() {
+                        "ON" => {
+                            ctx.reply_mode = resp_codec::ClientReplyMode::On;
+                            (
+                                vec![RespFrame::SimpleString(Bytes::from_static(b"OK"))],
+                                false,
+                            )
+                        }
+                        "OFF" => {
+                            ctx.reply_mode = resp_codec::ClientReplyMode::Off;
+                            (Vec::new(), false)
+                        }
+                        "SKIP" => {
+                            if ctx.reply_mode == resp_codec::ClientReplyMode::On {
+                                ctx.reply_mode = resp_codec::ClientReplyMode::Skip;
+                            }
+                            (Vec::new(), false)
+                        }
+                        _ => (
+                            vec![RespFrame::SimpleError(Bytes::from_static(
+                                b"ERR syntax error",
+                            ))],
+                            false,
+                        ),
+                    }
+                }
                 _ => (
                     vec![RespFrame::SimpleString(Bytes::from_static(b"OK"))],
                     false,

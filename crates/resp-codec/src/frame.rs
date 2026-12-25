@@ -52,6 +52,8 @@ pub struct FrameSpan {
     pub is_error: bool,
     /// True for RESP3 `>` push frames.
     pub is_push: bool,
+    /// True for RESP2 `$-1` / `*-1` and RESP3 `_` null frames.
+    pub is_null: bool,
 }
 
 /// Outcome of an incremental [`scan_frame`] attempt.
@@ -235,6 +237,7 @@ pub fn scan_frame(
             kind,
             is_error: matches!(kind, FrameKind::SimpleError | FrameKind::BlobError),
             is_push: matches!(kind, FrameKind::Push),
+            is_null: matches!(kind, FrameKind::Null),
         })),
         None => Ok(ScanStatus::NeedMore),
     }
@@ -371,6 +374,55 @@ fn scan_at(
             Ok(Some(FrameKind::BigNumber))
         }
         b'$' | b'!' | b'=' => {
+            // RESP3 streamed string: `$?\r\n;len\r\n<bytes>\r\n...;0\r\n`
+            if prefix == b'$' && line == b"?" {
+                let mut cur = after_line;
+                loop {
+                    if cur >= buf.len() {
+                        return Ok(None);
+                    }
+                    if buf[cur] != b';' {
+                        return Err(CodecError::Protocol(
+                            "expected ';' chunk prefix in RESP3 streamed string".into(),
+                        ));
+                    }
+                    let Some(chunk_le) = find_crlf(buf, cur + 1, config.max_frame_size)? else {
+                        return Ok(None);
+                    };
+                    let chunk_len = parse_i64(&buf[cur + 1..chunk_le])?;
+                    if chunk_len < 0 {
+                        return Err(CodecError::InvalidLength(chunk_len));
+                    }
+                    let chunk_len = usize::try_from(chunk_len)
+                        .map_err(|_| CodecError::InvalidLength(chunk_len))?;
+                    let after_hdr = chunk_le + 2;
+                    if chunk_len == 0 {
+                        *pos = after_hdr;
+                        return Ok(Some(FrameKind::BulkString));
+                    }
+                    let chunk_end = after_hdr
+                        .checked_add(chunk_len)
+                        .and_then(|v| v.checked_add(2))
+                        .ok_or(CodecError::MaxFrameSizeExceeded {
+                            limit: config.max_frame_size,
+                            actual: usize::MAX,
+                        })?;
+                    if chunk_end > config.max_frame_size {
+                        return Err(CodecError::MaxFrameSizeExceeded {
+                            limit: config.max_frame_size,
+                            actual: chunk_end,
+                        });
+                    }
+                    if buf.len() < chunk_end {
+                        return Ok(None);
+                    }
+                    if &buf[after_hdr + chunk_len..chunk_end] != b"\r\n" {
+                        return Err(CodecError::MissingCrlf);
+                    }
+                    cur = chunk_end;
+                }
+            }
+
             let len = parse_i64(line)?;
             if len == -1 && prefix == b'$' {
                 *pos = after_line;
@@ -414,6 +466,47 @@ fn scan_at(
             Ok(Some(kind))
         }
         b'*' | b'~' | b'>' | b'%' | b'|' => {
+            let is_pair_aggregate = matches!(prefix, b'%' | b'|');
+            let kind = match prefix {
+                b'*' => FrameKind::Array,
+                b'~' => FrameKind::Set,
+                b'>' => FrameKind::Push,
+                b'%' => FrameKind::Map,
+                _ => FrameKind::Attribute,
+            };
+
+            // RESP3 streamed aggregates: `*?\r\n ... .\r\n`, `%?\r\n ... .\r\n`, `~?\r\n ... .\r\n`
+            if line == b"?" {
+                let mut cur = after_line;
+                loop {
+                    if cur >= buf.len() {
+                        return Ok(None);
+                    }
+                    if buf[cur] == b'.' {
+                        if cur + 2 >= buf.len() {
+                            return Ok(None);
+                        }
+                        if &buf[cur..cur + 3] != b".\r\n" {
+                            return Err(CodecError::Protocol(
+                                "invalid RESP3 stream terminator".into(),
+                            ));
+                        }
+                        *pos = cur + 3;
+                        return Ok(Some(kind));
+                    }
+                    match scan_at(buf, &mut cur, depth + 1, false, config)? {
+                        Some(_) => {}
+                        None => return Ok(None),
+                    }
+                    if is_pair_aggregate {
+                        match scan_at(buf, &mut cur, depth + 1, false, config)? {
+                            Some(_) => {}
+                            None => return Ok(None),
+                        }
+                    }
+                }
+            }
+
             let count = parse_i64(line)?;
             if count == -1 && prefix == b'*' {
                 *pos = after_line;
@@ -423,7 +516,6 @@ fn scan_at(
                 return Err(CodecError::InvalidLength(count));
             }
             let count = usize::try_from(count).map_err(|_| CodecError::InvalidLength(count))?;
-            let is_pair_aggregate = matches!(prefix, b'%' | b'|');
             let total_elements = if is_pair_aggregate {
                 count
                     .checked_mul(2)
@@ -451,13 +543,6 @@ fn scan_at(
                 }
             }
             *pos = cur;
-            let kind = match prefix {
-                b'*' => FrameKind::Array,
-                b'~' => FrameKind::Set,
-                b'>' => FrameKind::Push,
-                b'%' => FrameKind::Map,
-                _ => FrameKind::Attribute,
-            };
             Ok(Some(kind))
         }
         _ => unreachable!(),
@@ -586,6 +671,21 @@ fn decode_at(buf: &[u8], pos: &mut usize, allow_inline: bool) -> Result<RespFram
             Ok(RespFrame::BigNumber(Bytes::copy_from_slice(line)))
         }
         b'$' => {
+            if line == b"?" {
+                let mut cur = after_line;
+                let mut joined = BytesMut::new();
+                loop {
+                    let chunk_le = find_crlf_unchecked(buf, cur + 1);
+                    let chunk_len = parse_i64(&buf[cur + 1..chunk_le])? as usize;
+                    let after_hdr = chunk_le + 2;
+                    if chunk_len == 0 {
+                        *pos = after_hdr;
+                        return Ok(RespFrame::BulkString(joined.freeze()));
+                    }
+                    joined.extend_from_slice(&buf[after_hdr..after_hdr + chunk_len]);
+                    cur = after_hdr + chunk_len + 2;
+                }
+            }
             let len = parse_i64(line)?;
             if len == -1 {
                 *pos = after_line;
@@ -611,6 +711,15 @@ fn decode_at(buf: &[u8], pos: &mut usize, allow_inline: bool) -> Result<RespFram
             Ok(RespFrame::VerbatimString { encoding, data })
         }
         b'*' => {
+            if line == b"?" {
+                *pos = after_line;
+                let mut items = Vec::new();
+                while *pos < buf.len() && buf[*pos] != b'.' {
+                    items.push(decode_at(buf, pos, false)?);
+                }
+                *pos += 3; // .\r\n
+                return Ok(RespFrame::Array(items));
+            }
             let count = parse_i64(line)?;
             if count == -1 {
                 *pos = after_line;
@@ -625,11 +734,20 @@ fn decode_at(buf: &[u8], pos: &mut usize, allow_inline: bool) -> Result<RespFram
             Ok(RespFrame::Array(items))
         }
         b'~' | b'>' => {
-            let count = parse_i64(line)? as usize;
-            *pos = after_line;
-            let mut items = Vec::with_capacity(count.min(1024));
-            for _ in 0..count {
-                items.push(decode_at(buf, pos, false)?);
+            let mut items = Vec::new();
+            if line == b"?" {
+                *pos = after_line;
+                while *pos < buf.len() && buf[*pos] != b'.' {
+                    items.push(decode_at(buf, pos, false)?);
+                }
+                *pos += 3;
+            } else {
+                let count = parse_i64(line)? as usize;
+                *pos = after_line;
+                items.reserve(count.min(1024));
+                for _ in 0..count {
+                    items.push(decode_at(buf, pos, false)?);
+                }
             }
             if prefix == b'~' {
                 Ok(RespFrame::Set(items))
@@ -638,13 +756,24 @@ fn decode_at(buf: &[u8], pos: &mut usize, allow_inline: bool) -> Result<RespFram
             }
         }
         b'%' | b'|' => {
-            let count = parse_i64(line)? as usize;
-            *pos = after_line;
-            let mut pairs = Vec::with_capacity(count.min(1024));
-            for _ in 0..count {
-                let k = decode_at(buf, pos, false)?;
-                let v = decode_at(buf, pos, false)?;
-                pairs.push((k, v));
+            let mut pairs = Vec::new();
+            if line == b"?" {
+                *pos = after_line;
+                while *pos < buf.len() && buf[*pos] != b'.' {
+                    let k = decode_at(buf, pos, false)?;
+                    let v = decode_at(buf, pos, false)?;
+                    pairs.push((k, v));
+                }
+                *pos += 3;
+            } else {
+                let count = parse_i64(line)? as usize;
+                *pos = after_line;
+                pairs.reserve(count.min(1024));
+                for _ in 0..count {
+                    let k = decode_at(buf, pos, false)?;
+                    let v = decode_at(buf, pos, false)?;
+                    pairs.push((k, v));
+                }
             }
             if prefix == b'%' {
                 Ok(RespFrame::Map(pairs))
@@ -803,6 +932,47 @@ pub fn extract_command_slices(raw: &[u8], max_args: usize) -> Vec<&[u8]> {
         }
     }
     out
+}
+
+/// Extract the leading Redis error code token (e.g. `"ERR"`, `"WRONGTYPE"`, `"MOVED"`, `"ASK"`,
+/// `"OOM"`, `"NOSCRIPT"`, `"NOPERM"`) from a RESP2 `-` simple error or RESP3 `!` blob error frame.
+pub fn extract_error_kind(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let body = match raw[0] {
+        b'-' => {
+            let end = find_crlf_unchecked(raw, 1);
+            &raw[1..end]
+        }
+        b'!' => {
+            let le = find_crlf_unchecked(raw, 1);
+            let len = parse_i64(&raw[1..le]).ok()?;
+            if len <= 0 {
+                return Some("ERR".to_owned());
+            }
+            let start = le + 2;
+            let end = (start + len as usize).min(raw.len());
+            &raw[start..end]
+        }
+        _ => return None,
+    };
+    let s = std::str::from_utf8(body).ok()?.trim();
+    let token = s
+        .split(|c: char| c.is_ascii_whitespace() || c == ':')
+        .next()
+        .unwrap_or("ERR");
+    if token.is_empty() {
+        Some("ERR".to_owned())
+    } else {
+        Some(
+            token
+                .chars()
+                .take(32)
+                .collect::<String>()
+                .to_ascii_uppercase(),
+        )
+    }
 }
 
 /// Inspect the leading string element and optional 3rd integer element of a RESP array or push frame

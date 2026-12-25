@@ -51,6 +51,8 @@ pub fn parse_monitor_line(line: &str) -> Option<TelemetryEvent> {
         resp_bytes: 0,
         latency_us: 0,
         is_error: false,
+        error_kind: None,
+        cache_hit: None,
     })
 }
 

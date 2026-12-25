@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::space_saving::SpaceSaving;
 
 const MAX_DISTINCT_COMMANDS: usize = 256;
+const MAX_DISTINCT_ERROR_KINDS: usize = 128;
+const MAX_TRACKED_CLIENTS: usize = 512;
 const MAX_HIST_VALUE_US: u64 = 60_000_000; // 60 seconds
 
 /// Single command telemetry observation ingested by [`AnalyticsEngine`].
@@ -22,6 +24,10 @@ pub struct TelemetryEvent {
     pub resp_bytes: usize,
     pub latency_us: u64,
     pub is_error: bool,
+    #[serde(default)]
+    pub error_kind: Option<String>,
+    #[serde(default)]
+    pub cache_hit: Option<bool>,
 }
 
 impl From<&CommandTelemetry> for TelemetryEvent {
@@ -37,6 +43,8 @@ impl From<&CommandTelemetry> for TelemetryEvent {
             resp_bytes: t.resp_bytes,
             latency_us: t.latency_us,
             is_error: t.is_error,
+            error_kind: t.error_kind.clone(),
+            cache_hit: t.cache_hit,
         }
     }
 }
@@ -101,6 +109,30 @@ pub struct PatternSummary {
     pub total_bytes: u64,
     pub avg_latency_us: u64,
     pub errors: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub cache_misses: u64,
+    #[serde(default)]
+    pub cache_hit_rate_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorKindSummary {
+    pub kind: String,
+    pub count: u64,
+    pub share_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientSummary {
+    pub client_id: u64,
+    pub count: u64,
+    pub errors: u64,
+    pub total_bytes: u64,
+    pub avg_latency_us: u64,
+    pub last_db: u32,
+    pub last_cmd: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +169,12 @@ pub struct AnalyticsSnapshot {
     pub total_errors: u64,
     pub total_req_bytes: u64,
     pub total_resp_bytes: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub cache_misses: u64,
+    #[serde(default)]
+    pub cache_hit_rate_pct: Option<f64>,
     pub active_clients: usize,
     pub dropped_events: u64,
     pub push_messages: u64,
@@ -155,6 +193,20 @@ pub struct AnalyticsSnapshot {
     pub big_values: Vec<BigValueEntry>,
     pub slow_commands: Vec<SlowCommandEntry>,
     pub live_stream: Vec<SlowCommandEntry>,
+    #[serde(default)]
+    pub error_kinds: Vec<ErrorKindSummary>,
+    #[serde(default)]
+    pub clients: Vec<ClientSummary>,
+}
+
+struct ClientStats {
+    count: u64,
+    errors: u64,
+    total_bytes: u64,
+    total_latency_us: u64,
+    last_db: u32,
+    last_cmd: String,
+    last_ts_us: u64,
 }
 
 struct CommandStats {
@@ -212,9 +264,13 @@ pub struct AnalyticsEngine {
     total_errors: u64,
     total_req_bytes: u64,
     total_resp_bytes: u64,
+    cache_hits: u64,
+    cache_misses: u64,
     push_messages: u64,
     global_hist: Histogram<u64>,
     commands: HashMap<String, CommandStats>,
+    error_kinds: HashMap<String, u64>,
+    clients: HashMap<u64, ClientStats>,
     hot_keys: SpaceSaving<String>,
     patterns: SpaceSaving<String>,
     big_values: Vec<BigValueEntry>,
@@ -248,9 +304,13 @@ impl AnalyticsEngine {
             total_errors: 0,
             total_req_bytes: 0,
             total_resp_bytes: 0,
+            cache_hits: 0,
+            cache_misses: 0,
             push_messages: 0,
             global_hist: new_histogram(3),
             commands: HashMap::with_capacity(64),
+            error_kinds: HashMap::with_capacity(16),
+            clients: HashMap::with_capacity(64),
             current_bucket: None,
             qps_history,
             p99_history_us,
@@ -272,9 +332,13 @@ impl AnalyticsEngine {
         self.total_errors = 0;
         self.total_req_bytes = 0;
         self.total_resp_bytes = 0;
+        self.cache_hits = 0;
+        self.cache_misses = 0;
         self.push_messages = 0;
         self.global_hist.reset();
         self.commands.clear();
+        self.error_kinds.clear();
+        self.clients.clear();
         self.hot_keys.clear();
         self.patterns.clear();
         self.big_values.clear();
@@ -321,6 +385,20 @@ impl AnalyticsEngine {
         self.total_commands = self.total_commands.saturating_add(1);
         if ev.is_error {
             self.total_errors = self.total_errors.saturating_add(1);
+            let kind = ev.error_kind.clone().unwrap_or_else(|| "ERR".to_owned());
+            let k = if self.error_kinds.contains_key(&kind)
+                || self.error_kinds.len() < MAX_DISTINCT_ERROR_KINDS
+            {
+                kind
+            } else {
+                "OTHER".to_owned()
+            };
+            *self.error_kinds.entry(k).or_insert(0) += 1;
+        }
+        match ev.cache_hit {
+            Some(true) => self.cache_hits = self.cache_hits.saturating_add(1),
+            Some(false) => self.cache_misses = self.cache_misses.saturating_add(1),
+            None => {}
         }
         self.total_req_bytes = self.total_req_bytes.saturating_add(ev.req_bytes as u64);
         self.total_resp_bytes = self.total_resp_bytes.saturating_add(ev.resp_bytes as u64);
@@ -351,16 +429,61 @@ impl AnalyticsEngine {
 
         let total_bytes = ev.req_bytes.saturating_add(ev.resp_bytes);
 
+        // Per-client stats (bounded to MAX_TRACKED_CLIENTS; evict oldest on overflow)
+        if ev.client_id != 0 {
+            if !self.clients.contains_key(&ev.client_id)
+                && self.clients.len() >= MAX_TRACKED_CLIENTS
+                && let Some(&oldest_id) = self
+                    .clients
+                    .iter()
+                    .min_by_key(|(_, c)| c.last_ts_us)
+                    .map(|(id, _)| id)
+            {
+                self.clients.remove(&oldest_id);
+            }
+            let cl = self
+                .clients
+                .entry(ev.client_id)
+                .or_insert_with(|| ClientStats {
+                    count: 0,
+                    errors: 0,
+                    total_bytes: 0,
+                    total_latency_us: 0,
+                    last_db: ev.db,
+                    last_cmd: ev.cmd.clone(),
+                    last_ts_us: ev.timestamp_us,
+                });
+            cl.count = cl.count.saturating_add(1);
+            if ev.is_error {
+                cl.errors = cl.errors.saturating_add(1);
+            }
+            cl.total_bytes = cl.total_bytes.saturating_add(total_bytes as u64);
+            cl.total_latency_us = cl.total_latency_us.saturating_add(ev.latency_us);
+            cl.last_db = ev.db;
+            cl.last_cmd = ev.cmd.clone();
+            cl.last_ts_us = ev.timestamp_us;
+        }
+
         if let Some(ref key) = ev.key {
-            self.hot_keys
-                .observe(key.clone(), total_bytes as u64, ev.latency_us, ev.is_error);
+            self.hot_keys.observe_with_cache(
+                key.clone(),
+                total_bytes as u64,
+                ev.latency_us,
+                ev.is_error,
+                ev.cache_hit,
+            );
 
             let pat = ev
                 .pattern
                 .clone()
                 .unwrap_or_else(|| resp_codec::normalize_key_pattern(key));
-            self.patterns
-                .observe(pat.clone(), total_bytes as u64, ev.latency_us, ev.is_error);
+            self.patterns.observe_with_cache(
+                pat.clone(),
+                total_bytes as u64,
+                ev.latency_us,
+                ev.is_error,
+                ev.cache_hit,
+            );
 
             self.observe_big_value(BigValueEntry {
                 timestamp_us: ev.timestamp_us,
@@ -551,6 +674,12 @@ impl AnalyticsEngine {
             .into_iter()
             .map(|e| {
                 let observed = e.count.saturating_sub(e.error).max(1);
+                let lookups = e.cache_hits.saturating_add(e.cache_misses);
+                let cache_hit_rate_pct = if lookups > 0 {
+                    Some((e.cache_hits as f64 / lookups as f64) * 100.0)
+                } else {
+                    None
+                };
                 PatternSummary {
                     pattern: e.key,
                     count: e.count,
@@ -559,9 +688,48 @@ impl AnalyticsEngine {
                     total_bytes: e.total_bytes,
                     avg_latency_us: e.total_latency_us / observed,
                     errors: e.errors,
+                    cache_hits: e.cache_hits,
+                    cache_misses: e.cache_misses,
+                    cache_hit_rate_pct,
                 }
             })
             .collect();
+
+        let err_total_f = self.total_errors.max(1) as f64;
+        let mut error_kinds: Vec<ErrorKindSummary> = self
+            .error_kinds
+            .iter()
+            .map(|(kind, &count)| ErrorKindSummary {
+                kind: kind.clone(),
+                count,
+                share_pct: (count as f64 / err_total_f) * 100.0,
+            })
+            .collect();
+        error_kinds.sort_by_key(|e| std::cmp::Reverse(e.count));
+        error_kinds.truncate(top_n);
+
+        let mut clients: Vec<ClientSummary> = self
+            .clients
+            .iter()
+            .map(|(&client_id, c)| ClientSummary {
+                client_id,
+                count: c.count,
+                errors: c.errors,
+                total_bytes: c.total_bytes,
+                avg_latency_us: c.total_latency_us / c.count.max(1),
+                last_db: c.last_db,
+                last_cmd: c.last_cmd.clone(),
+            })
+            .collect();
+        clients.sort_by_key(|c| std::cmp::Reverse(c.count));
+        clients.truncate(top_n);
+
+        let total_lookups = self.cache_hits.saturating_add(self.cache_misses);
+        let cache_hit_rate_pct = if total_lookups > 0 {
+            Some((self.cache_hits as f64 / total_lookups as f64) * 100.0)
+        } else {
+            None
+        };
 
         let mut slow_commands: Vec<SlowCommandEntry> =
             self.slow_commands.iter().rev().cloned().collect();
@@ -580,6 +748,9 @@ impl AnalyticsEngine {
             total_errors: self.total_errors,
             total_req_bytes: self.total_req_bytes,
             total_resp_bytes: self.total_resp_bytes,
+            cache_hits: self.cache_hits,
+            cache_misses: self.cache_misses,
+            cache_hit_rate_pct,
             active_clients,
             dropped_events,
             push_messages: self.push_messages,
@@ -602,6 +773,8 @@ impl AnalyticsEngine {
             big_values,
             slow_commands,
             live_stream,
+            error_kinds,
+            clients,
         }
     }
 }

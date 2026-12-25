@@ -11,6 +11,8 @@ pub struct SpaceSavingEntry<K> {
     pub total_bytes: u64,
     pub total_latency_us: u64,
     pub errors: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
 }
 
 /// Bounded-memory Space-Saving Top-K frequency tracker (Metwally et al.).
@@ -50,6 +52,21 @@ impl<K: Eq + Hash + Clone> SpaceSaving<K> {
 
     /// Observe one occurrence of `key` along with payload bytes, latency, and error flag.
     pub fn observe(&mut self, key: K, bytes: u64, latency_us: u64, is_error: bool) {
+        self.observe_with_cache(key, bytes, latency_us, is_error, None);
+    }
+
+    /// Observe one occurrence of `key` including optional cache hit/miss classification.
+    pub fn observe_with_cache(
+        &mut self,
+        key: K,
+        bytes: u64,
+        latency_us: u64,
+        is_error: bool,
+        cache_hit: Option<bool>,
+    ) {
+        let hit_inc = u64::from(cache_hit == Some(true));
+        let miss_inc = u64::from(cache_hit == Some(false));
+
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.count = entry.count.saturating_add(1);
             entry.total_bytes = entry.total_bytes.saturating_add(bytes);
@@ -57,6 +74,8 @@ impl<K: Eq + Hash + Clone> SpaceSaving<K> {
             if is_error {
                 entry.errors = entry.errors.saturating_add(1);
             }
+            entry.cache_hits = entry.cache_hits.saturating_add(hit_inc);
+            entry.cache_misses = entry.cache_misses.saturating_add(miss_inc);
             return;
         }
 
@@ -70,6 +89,8 @@ impl<K: Eq + Hash + Clone> SpaceSaving<K> {
                     total_bytes: bytes,
                     total_latency_us: latency_us,
                     errors: u64::from(is_error),
+                    cache_hits: hit_inc,
+                    cache_misses: miss_inc,
                 },
             );
             return;
@@ -95,6 +116,8 @@ impl<K: Eq + Hash + Clone> SpaceSaving<K> {
                     total_bytes: bytes,
                     total_latency_us: latency_us,
                     errors: u64::from(is_error),
+                    cache_hits: hit_inc,
+                    cache_misses: miss_inc,
                 },
             );
         }

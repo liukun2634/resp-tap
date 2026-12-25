@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 
 use anyhow::{Context, Result};
 use resp_analytics::{
@@ -11,10 +11,15 @@ use crate::recorder::TrafficRecord;
 use crate::report::{render_markdown_report, render_table_report};
 
 /// Stream a JSONL traffic recording or `redis-cli MONITOR` log through [`AnalyticsEngine`].
+/// Pass `-` as the file path to read directly from stdin (e.g. `redis-cli MONITOR | resp-tap analyze - --from-monitor`).
 pub fn run_analyze(args: &AnalyzeArgs) -> Result<AnalyticsSnapshot> {
-    let file = File::open(&args.file)
-        .with_context(|| format!("failed to open input file {}", args.file.display()))?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let reader: Box<dyn BufRead> = if args.file.as_os_str() == "-" {
+        Box::new(BufReader::with_capacity(64 * 1024, io::stdin()))
+    } else {
+        let file = File::open(&args.file)
+            .with_context(|| format!("failed to open input file {}", args.file.display()))?;
+        Box::new(BufReader::with_capacity(64 * 1024, file))
+    };
 
     let cfg = AnalyticsConfig {
         slow_threshold_us: (args.slow_ms.max(0.0) * 1000.0) as u64,

@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 
 use bytes::Bytes;
 
-use crate::command::{CommandMeta, extract_command_meta};
-use crate::frame::{FrameKind, FrameSpan, inspect_array_header};
+use crate::command::{ClientReplyMode, CommandMeta, extract_command_meta, redact_raw_command};
+use crate::frame::{FrameKind, FrameSpan, extract_error_kind, inspect_array_header};
 
 /// Current protocol mode of a RESP connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +40,9 @@ pub struct CommandTelemetry {
     pub resp_bytes: usize,
     pub latency_us: u64,
     pub is_error: bool,
+    pub error_kind: Option<String>,
+    /// `Some(true)` = cache hit, `Some(false)` = cache miss (Null reply on read lookup), `None` = N/A.
+    pub cache_hit: Option<bool>,
     pub raw_cmd: Option<Bytes>,
 }
 
@@ -70,6 +73,7 @@ pub struct ConnectionState {
     db: u32,
     resp_version: u8,
     mode: ConnectionMode,
+    reply_mode: ClientReplyMode,
     in_flight: VecDeque<InFlightRequest>,
     max_in_flight: usize,
 }
@@ -81,6 +85,7 @@ impl ConnectionState {
             db: 0,
             resp_version: 2,
             mode: ConnectionMode::Normal,
+            reply_mode: ClientReplyMode::On,
             in_flight: VecDeque::with_capacity(16),
             max_in_flight: 16_384,
         }
@@ -102,6 +107,10 @@ impl ConnectionState {
         self.mode
     }
 
+    pub fn reply_mode(&self) -> ClientReplyMode {
+        self.reply_mode
+    }
+
     pub fn in_flight_len(&self) -> usize {
         self.in_flight.len()
     }
@@ -111,15 +120,59 @@ impl ConnectionState {
     pub fn on_client_frame(
         &mut self,
         raw: &[u8],
+        span: FrameSpan,
+        now_us: u64,
+        capture_raw: bool,
+    ) -> Option<CommandMeta> {
+        self.on_client_frame_with_options(raw, span, now_us, capture_raw, false)
+    }
+
+    /// Record a complete client request frame with optional credential/value redaction.
+    pub fn on_client_frame_with_options(
+        &mut self,
+        raw: &[u8],
         _span: FrameSpan,
         now_us: u64,
         capture_raw: bool,
+        redact: bool,
     ) -> Option<CommandMeta> {
         let meta = extract_command_meta(raw)?;
 
         // In MONITOR mode, the server streams arbitrary lines; stop queuing pairings.
         if self.mode == ConnectionMode::Monitor {
             return Some(meta);
+        }
+
+        // Handle `CLIENT REPLY ON|OFF|SKIP` so suppressed replies never drift FIFO pairing.
+        if let Some(new_mode) = meta.client_reply_mode {
+            match new_mode {
+                ClientReplyMode::Off => {
+                    self.reply_mode = ClientReplyMode::Off;
+                    return Some(meta);
+                }
+                ClientReplyMode::Skip => {
+                    if self.reply_mode == ClientReplyMode::On {
+                        self.reply_mode = ClientReplyMode::Skip;
+                    }
+                    return Some(meta);
+                }
+                ClientReplyMode::On => {
+                    self.reply_mode = ClientReplyMode::On;
+                }
+            }
+        } else {
+            match self.reply_mode {
+                ClientReplyMode::Off => {
+                    self.apply_post_response_state(&meta, false);
+                    return Some(meta);
+                }
+                ClientReplyMode::Skip => {
+                    self.reply_mode = ClientReplyMode::On;
+                    self.apply_post_response_state(&meta, false);
+                    return Some(meta);
+                }
+                ClientReplyMode::On => {}
+            }
         }
 
         let remaining_replies = match meta.name.as_str() {
@@ -143,15 +196,21 @@ impl ConnectionState {
             self.in_flight.pop_front();
         }
 
+        let raw_cmd = if capture_raw {
+            if redact {
+                Some(redact_raw_command(raw, true))
+            } else {
+                Some(Bytes::copy_from_slice(raw))
+            }
+        } else {
+            None
+        };
+
         self.in_flight.push_back(InFlightRequest {
             sent_at_us: now_us,
             meta: meta.clone(),
             req_bytes: raw.len(),
-            raw_cmd: if capture_raw {
-                Some(Bytes::copy_from_slice(raw))
-            } else {
-                None
-            },
+            raw_cmd,
             remaining_replies,
             accum_resp_bytes: 0,
         });
@@ -212,6 +271,16 @@ impl ConnectionState {
 
         self.apply_post_response_state(&req.meta, span.is_error);
         let latency_us = now_us.saturating_sub(req.sent_at_us);
+        let error_kind = if span.is_error {
+            extract_error_kind(raw)
+        } else {
+            None
+        };
+        let cache_hit = if req.meta.is_read_lookup && !span.is_error {
+            Some(!span.is_null)
+        } else {
+            None
+        };
 
         ServerEvent::CommandCompleted(CommandTelemetry {
             timestamp_us: now_us,
@@ -224,6 +293,8 @@ impl ConnectionState {
             resp_bytes: req.accum_resp_bytes,
             latency_us,
             is_error: span.is_error,
+            error_kind,
+            cache_hit,
             raw_cmd: req.raw_cmd,
         })
     }
@@ -271,6 +342,11 @@ impl ConnectionState {
                     return ServerEvent::Ignored;
                 }
                 let latency_us = now_us.saturating_sub(req.sent_at_us);
+                let error_kind = if span.is_error {
+                    extract_error_kind(raw)
+                } else {
+                    None
+                };
                 return ServerEvent::CommandCompleted(CommandTelemetry {
                     timestamp_us: now_us,
                     client_id: self.client_id,
@@ -282,6 +358,8 @@ impl ConnectionState {
                     resp_bytes: req.accum_resp_bytes,
                     latency_us,
                     is_error: span.is_error,
+                    error_kind,
+                    cache_hit: None,
                     raw_cmd: req.raw_cmd,
                 });
             }
@@ -330,6 +408,7 @@ impl ConnectionState {
                 self.db = 0;
                 self.resp_version = 2;
                 self.mode = ConnectionMode::Normal;
+                self.reply_mode = ClientReplyMode::On;
             }
             _ => {}
         }

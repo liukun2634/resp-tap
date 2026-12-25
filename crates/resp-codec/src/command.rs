@@ -1,4 +1,6 @@
-use crate::frame::extract_command_slices;
+use bytes::{Bytes, BytesMut};
+
+use crate::frame::{RespFrame, ScanConfig, extract_command_slices, parse_frame};
 
 /// High-level Redis/Valkey command family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,6 +18,14 @@ pub enum CommandCategory {
     Server,
     Generic,
     Other,
+}
+
+/// Reply suppression mode set via `CLIENT REPLY ON|OFF|SKIP`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientReplyMode {
+    On,
+    Off,
+    Skip,
 }
 
 /// Extracted command metadata from a client RESP request frame.
@@ -37,6 +47,10 @@ pub struct CommandMeta {
     pub hello_proto: Option<u8>,
     /// Number of channel arguments for Pub/Sub subscribe/unsubscribe commands.
     pub pubsub_channel_count: usize,
+    /// True for single-key cache read lookups whose Null reply indicates a cache miss.
+    pub is_read_lookup: bool,
+    /// Reply mode directive if command is `CLIENT REPLY ON|OFF|SKIP`.
+    pub client_reply_mode: Option<ClientReplyMode>,
 }
 
 const MAX_EXTRACTED_ARGS: usize = 32;
@@ -60,6 +74,7 @@ pub fn extract_command_meta_from_slices(args: &[&[u8]]) -> Option<CommandMeta> {
     let mut db_select = None;
     let mut hello_proto = None;
     let mut pubsub_channel_count = 0usize;
+    let mut client_reply_mode = None;
 
     let arg_str = |idx: usize| -> Option<String> {
         args.get(idx)
@@ -309,7 +324,23 @@ pub fn extract_command_meta_from_slices(args: &[&[u8]]) -> Option<CommandMeta> {
             }
             CommandCategory::Connection
         }
-        "PING" | "ECHO" | "AUTH" | "QUIT" | "RESET" | "CLIENT" => CommandCategory::Connection,
+        "CLIENT" => {
+            if args
+                .get(1)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"REPLY"))
+                && let Some(mode_arg) = args.get(2)
+            {
+                if mode_arg.eq_ignore_ascii_case(b"ON") {
+                    client_reply_mode = Some(ClientReplyMode::On);
+                } else if mode_arg.eq_ignore_ascii_case(b"OFF") {
+                    client_reply_mode = Some(ClientReplyMode::Off);
+                } else if mode_arg.eq_ignore_ascii_case(b"SKIP") {
+                    client_reply_mode = Some(ClientReplyMode::Skip);
+                }
+            }
+            CommandCategory::Connection
+        }
+        "PING" | "ECHO" | "AUTH" | "QUIT" | "RESET" => CommandCategory::Connection,
 
         // Server
         "INFO" | "CONFIG" | "MONITOR" | "DBSIZE" | "FLUSHDB" | "FLUSHALL" | "SCAN" | "KEYS"
@@ -321,6 +352,10 @@ pub fn extract_command_meta_from_slices(args: &[&[u8]]) -> Option<CommandMeta> {
         _ => CommandCategory::Other,
     };
 
+    let is_read_lookup = matches!(
+        cmd.as_str(),
+        "GET" | "HGET" | "GETDEL" | "GETEX" | "GETSET" | "LINDEX" | "ZSCORE"
+    );
     let primary_key = keys.first().cloned();
     let pattern = primary_key.as_deref().map(normalize_key_pattern);
 
@@ -333,7 +368,240 @@ pub fn extract_command_meta_from_slices(args: &[&[u8]]) -> Option<CommandMeta> {
         db_select,
         hello_proto,
         pubsub_channel_count,
+        is_read_lookup,
+        client_reply_mode,
     })
+}
+
+/// Returns `true` if `cmd` (case-insensitive) mutates server state or executes arbitrary scripts.
+/// Used by `replay --read-only` to safely filter out writes.
+pub fn is_mutating_command(cmd: &str) -> bool {
+    let upper = cmd.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "GET"
+            | "MGET"
+            | "STRLEN"
+            | "GETRANGE"
+            | "SUBSTR"
+            | "GETBIT"
+            | "BITCOUNT"
+            | "BITPOS"
+            | "BITFIELD_RO"
+            | "EXISTS"
+            | "TYPE"
+            | "TTL"
+            | "PTTL"
+            | "EXPIRETIME"
+            | "PEXPIRETIME"
+            | "DUMP"
+            | "SORT_RO"
+            | "OBJECT"
+            | "HGET"
+            | "HMGET"
+            | "HGETALL"
+            | "HEXISTS"
+            | "HLEN"
+            | "HKEYS"
+            | "HVALS"
+            | "HSCAN"
+            | "HRANDFIELD"
+            | "HSTRLEN"
+            | "HTTL"
+            | "HPTTL"
+            | "LRANGE"
+            | "LLEN"
+            | "LINDEX"
+            | "LPOS"
+            | "SMEMBERS"
+            | "SISMEMBER"
+            | "SMISMEMBER"
+            | "SCARD"
+            | "SRANDMEMBER"
+            | "SSCAN"
+            | "SUNION"
+            | "SINTER"
+            | "SDIFF"
+            | "SINTERCARD"
+            | "ZSCORE"
+            | "ZMSCORE"
+            | "ZRANK"
+            | "ZREVRANK"
+            | "ZCARD"
+            | "ZCOUNT"
+            | "ZLEXCOUNT"
+            | "ZRANGE"
+            | "ZREVRANGE"
+            | "ZRANGEBYSCORE"
+            | "ZREVRANGEBYSCORE"
+            | "ZRANGEBYLEX"
+            | "ZREVRANGEBYLEX"
+            | "ZSCAN"
+            | "ZRANDMEMBER"
+            | "ZUNION"
+            | "ZINTER"
+            | "ZDIFF"
+            | "ZINTERCARD"
+            | "XLEN"
+            | "XRANGE"
+            | "XREVRANGE"
+            | "XREAD"
+            | "XPENDING"
+            | "XINFO"
+            | "PFCOUNT"
+            | "GEODIST"
+            | "GEOHASH"
+            | "GEOPOS"
+            | "GEORADIUS_RO"
+            | "GEOSEARCH"
+            | "PING"
+            | "ECHO"
+            | "SELECT"
+            | "HELLO"
+            | "AUTH"
+            | "INFO"
+            | "DBSIZE"
+            | "SCAN"
+            | "KEYS"
+            | "TIME"
+            | "COMMAND"
+            | "ROLE"
+            | "PUBSUB"
+            | "SLOWLOG"
+            | "LATENCY"
+            | "EVAL_RO"
+            | "EVALSHA_RO"
+            | "FCALL_RO"
+    )
+}
+
+const REDACTED_BYTES: &[u8] = b"<REDACTED>";
+
+/// Redact credentials and (optionally) data values from a raw RESP command frame.
+///
+/// Always redacts secrets in `AUTH`, `HELLO ... AUTH`, `ACL SETUSER`, and sensitive `CONFIG SET`
+/// parameters. When `redact_values` is true, also replaces payload values in write commands while
+/// preserving the command name and keys so recordings remain diagnosable without leaking PII.
+pub fn redact_raw_command(raw: &[u8], redact_values: bool) -> Bytes {
+    let cfg = ScanConfig::default();
+    let mut args: Vec<Bytes> = match parse_frame(raw, true, &cfg) {
+        Ok(Some((RespFrame::Array(items), _))) => items
+            .into_iter()
+            .map(|it| match it {
+                RespFrame::BulkString(b) | RespFrame::SimpleString(b) => b,
+                RespFrame::Integer(n) => Bytes::from(n.to_string()),
+                _ => Bytes::from_static(REDACTED_BYTES),
+            })
+            .collect(),
+        Ok(Some((RespFrame::Inline(parts), _))) => parts,
+        _ => extract_command_slices(raw, 64)
+            .into_iter()
+            .map(Bytes::copy_from_slice)
+            .collect(),
+    };
+
+    if args.is_empty() {
+        return Bytes::copy_from_slice(raw);
+    }
+
+    let cmd = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+    let redacted = Bytes::from_static(REDACTED_BYTES);
+
+    // Always redact authentication & secret management commands.
+    match cmd.as_str() {
+        "AUTH" => {
+            for a in args.iter_mut().skip(1) {
+                *a = redacted.clone();
+            }
+        }
+        "HELLO" => {
+            let mut i = 1;
+            while i < args.len() {
+                if args[i].eq_ignore_ascii_case(b"AUTH") {
+                    if i + 1 < args.len() {
+                        args[i + 1] = redacted.clone();
+                    }
+                    if i + 2 < args.len() {
+                        args[i + 2] = redacted.clone();
+                    }
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        "ACL"
+            if args
+                .get(1)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"SETUSER")) =>
+        {
+            for a in args.iter_mut().skip(3) {
+                *a = redacted.clone();
+            }
+        }
+        "CONFIG" if args.get(1).is_some_and(|s| s.eq_ignore_ascii_case(b"SET")) => {
+            let mut i = 2;
+            while i + 1 < args.len() {
+                let param = String::from_utf8_lossy(&args[i]).to_ascii_lowercase();
+                if param.contains("pass") || param.contains("auth") || param.contains("key") {
+                    args[i + 1] = redacted.clone();
+                }
+                i += 2;
+            }
+        }
+        _ => {}
+    }
+
+    if redact_values {
+        match cmd.as_str() {
+            "SET" | "SETNX" | "GETSET" | "APPEND" | "PUBLISH" | "SPUBLISH" => {
+                if args.len() > 2 {
+                    args[2] = redacted.clone();
+                }
+            }
+            "SETEX" | "PSETEX" | "SETRANGE" | "LSET" => {
+                if args.len() > 3 {
+                    args[3] = redacted.clone();
+                }
+            }
+            "MSET" | "MSETNX" => {
+                let mut i = 2;
+                while i < args.len() {
+                    args[i] = redacted.clone();
+                    i += 2;
+                }
+            }
+            "HSET" | "HMSET" | "HSETNX" => {
+                let mut i = 3;
+                while i < args.len() {
+                    args[i] = redacted.clone();
+                    i += 2;
+                }
+            }
+            "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "SADD" => {
+                for a in args.iter_mut().skip(2) {
+                    *a = redacted.clone();
+                }
+            }
+            "XADD" => {
+                // XADD key [NOMKSTREAM] [MAXLEN ...] id field value [field value ...]
+                if args.len() > 3 {
+                    let mut i = args.len();
+                    // Walk from end in (field, value) pairs while >= 4
+                    while i >= 5 {
+                        args[i - 1] = redacted.clone();
+                        i -= 2;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let frame = RespFrame::Array(args.into_iter().map(RespFrame::BulkString).collect());
+    let mut out = BytesMut::with_capacity(raw.len());
+    frame.encode(&mut out);
+    out.freeze()
 }
 
 fn extract_numkeys(args: &[&[u8]], numkeys_idx: usize, keys: &mut Vec<String>) {

@@ -7,7 +7,7 @@
 
 **Zero-copy RESP2/RESP3 transparent diagnostic proxy, traffic recorder/replayer, offline `MONITOR` analyzer, and real-time TUI for Redis, Valkey, Dragonfly, and Garnet.**
 
-Shipped as a single ~3.3 MiB Rust binary with zero runtime dependencies. Built around a pure **Sans-IO** RESP2/RESP3 codec, bounded-memory **Space-Saving Top-K** hot-key detection, and **HdrHistogram** microsecond latency percentiles.
+Shipped as a single ~5.3 MiB Rust binary (`#![forbid(unsafe_code)]`, built-in `rustls` TLS, zero OpenSSL/runtime dependencies). Built around a pure **Sans-IO** RESP2/RESP3 codec, bounded-memory **Space-Saving Top-K** hot-key detection, and **HdrHistogram** microsecond latency percentiles.
 
 ---
 
@@ -16,15 +16,19 @@ Shipped as a single ~3.3 MiB Rust binary with zero runtime dependencies. Built a
 | Capability | `resp-tap` | `redis-cli MONITOR` | `redis-faina` (archived) |
 |---|:---:|:---:|:---:|
 | Zero impact on Redis main event loop | Yes (transparent proxy) | No (blocks single-threaded Redis ~50%) | Offline only (depends on `MONITOR`) |
-| Full RESP2 + RESP3 (`Map`, `Set`, `Attribute`, `Push`) | Yes | Partial (text dump) | RESP2 `MONITOR` only |
+| Full RESP2 + RESP3 (incl. streamed `$?`/`*?`, `Push`) | Yes | Partial (text dump) | RESP2 `MONITOR` only |
 | Real-time P50 / P95 / P99 / Max latency | Yes (`HdrHistogram`) | No | No (timestamps only) |
+| Cache Hit / Miss ratio (global & per Key Pattern) | Yes | No | No |
+| Error Kind & Cluster Redirect breakdown (`MOVED`/`ASK`) | Yes | No | No |
 | Bounded-memory Hot Keys under millions of keys | Yes (Space-Saving Top-K) | No | No (unbounded Python dicts) |
 | Key Pattern normalization (`user:{id}:cart`, `{uuid}`, `{hex}`) | Yes | No | Basic prefix split |
 | Big Values / Payload size detection | Yes (request + response bytes) | No | No |
-| Pipelining, `MULTI/EXEC`, Pub/Sub & RESP3 `>` Push safe | Yes | N/A | N/A |
-| Record & Replay JSONL traffic with latency diff | Yes | No | No |
+| Pipelining, `MULTI/EXEC`, Pub/Sub, `CLIENT REPLY OFF/SKIP` | Yes | N/A | N/A |
+| Upstream & Listener TLS (`rustls`, custom CA, SNI) | Yes | Limited | N/A |
+| Redacted Record (`--redact`) & Read-Only Replay (`--read-only`) | Yes | No | No |
+| Prometheus `/metrics` endpoint & CI `diff` regression gate | Yes | No | No |
 | Fault injection (latency, jitter, error rate, key prefix) | Yes | No | No |
-| Offline `redis-cli MONITOR` log analyzer | Yes (`analyze --from-monitor`) | N/A | Yes (Python 2/3) |
+| Offline & piped stdin `MONITOR` analyzer (`analyze -`) | Yes (`analyze --from-monitor`) | N/A | Yes (Python 2/3) |
 | Zero-Docker embedded dev server (`--standalone`) | Yes | No | No |
 
 ---
@@ -33,14 +37,14 @@ Shipped as a single ~3.3 MiB Rust binary with zero runtime dependencies. Built a
 
 ```mermaid
 flowchart LR
-    Client["Redis / Valkey Client"] <-->|"Raw TCP bytes (zero re-encode)"| Proxy
+    Client["Redis / Valkey Client\n(Plain TCP or TLS)"] <-->|"Raw wire bytes (zero re-encode)"| Proxy
 
-    subgraph resp-tap ["resp-tap (Single Rust Binary)"]
-        Proxy["Tokio Transparent Proxy\n(TCP_NODELAY + batched write_all)"]
-        Codec["resp-codec (Pure Sans-IO)\nRESP2/3 Scanner + Key Normalizer\n+ Pipelined/PubSub/Push State Machine"]
+    subgraph resp-tap ["resp-tap (Single Rust Binary, #![forbid(unsafe_code)])"]
+        Proxy["Single-Task Zero-Lock Proxy\n(tokio::select! + rustls TLS + Graceful Drain)"]
+        Codec["resp-codec (Pure Sans-IO)\nRESP2/3 + Stream Scanner + Key Normalizer\n+ Pipelined/PubSub/Push/ReplyMode State Machine"]
         Chan["Bounded MPSC Channel\n(non-blocking try_send;\ndrops telemetry before stalling)"]
-        Analytics["resp-analytics (Pure Rust)\nSpace-Saving Top-K + Pattern Aggregator\n+ Big Values + HdrHistogram"]
-        Outputs["Ratatui 6-Tab TUI\nJSONL Recorder\nJSON / Markdown Reports"]
+        Analytics["resp-analytics (Pure Rust)\nSpace-Saving Top-K + Pattern Hit Rate\n+ Error Kinds + Per-Client + HdrHistogram"]
+        Outputs["Ratatui 7-Tab TUI\nPrometheus /metrics\nRedacted JSONL Recorder\nJSON / Markdown / Diff Reports"]
 
         Proxy -->|"zero-copy slice"| Codec
         Codec -->|"CommandTelemetry"| Chan
@@ -48,18 +52,20 @@ flowchart LR
         Analytics --> Outputs
     end
 
-    Proxy <-->|"Original wire bytes untouched"| Upstream["Redis / Valkey / Dragonfly / Garnet\n(or embedded --standalone server)"]
+    Proxy <-->|"Original wire bytes untouched (TCP or TLS)"| Upstream["Redis / Valkey / Dragonfly / Garnet\n(or embedded --standalone server)"]
 ```
 
-- **Zero-re-encode forwarding**: `resp-codec::scan_frame` locates exact RESP2/RESP3 frame boundaries without allocating or re-serializing payloads; the proxy forwards the original wire bytes verbatim.
+- **Zero-re-encode, zero-lock forwarding**: `resp-codec::scan_frame` locates exact RESP2/RESP3 frame boundaries without allocating or re-serializing payloads; each connection runs inside a single `tokio::select!` task owning `ConnectionState` directly on stack and forwards original wire bytes verbatim.
 - **Non-blocking telemetry**: Proxy workers strictly use bounded `try_send`. If the TUI or disk recorder falls behind, telemetry events are counted as `dropped_events` rather than adding tail latency to client traffic.
-- **Bounded memory**: Hot-key and key-pattern tables use the Metwally **Space-Saving** algorithm with fixed capacity, guaranteeing constant memory even under millions of random keys.
+- **Bounded memory**: Hot-key, key-pattern, error-kind, and per-client tables all enforce strict capacity bounds (Metwally **Space-Saving** + bounded eviction), guaranteeing flat memory even under millions of random keys.
 
 ---
 
 ## Quickstart (Zero Docker Required)
 
-### Build from source
+### Download prebuilt binary
+
+Download the latest archive (Linux, macOS Apple Silicon/Intel, Windows + `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/liukun2634/resp-tap/releases/latest), or build from source:
 
 ```bash
 git clone https://github.com/liukun2634/resp-tap.git
@@ -94,13 +100,34 @@ resp-tap bench --standalone --clients 16 --requests 100000 --pipeline 16
 # Live Ratatui dashboard in front of Redis / Valkey / Dragonfly / Garnet
 resp-tap proxy --listen 127.0.0.1:6380 --upstream 127.0.0.1:6379 --tui --slow-ms 5
 
-# Headless proxy with JSONL traffic recording and shutdown reports
+# Headless proxy with redacted JSONL recording, Prometheus /metrics, and shutdown reports
 resp-tap proxy \
   --listen 127.0.0.1:6380 \
   --upstream 127.0.0.1:6379 \
+  --metrics-listen 127.0.0.1:9121 \
   --record traffic.jsonl \
+  --redact \
   --report-json report.json \
   --report-md report.md
+
+# Connect to TLS-enabled managed Redis (ElastiCache / Azure Managed Redis / Upstash)
+resp-tap proxy \
+  --listen 127.0.0.1:6380 \
+  --upstream my-cluster.redis.cache.windows.net:6380 \
+  --upstream-tls \
+  --tui
+
+# Terminate client TLS with custom cert/key and connect over TLS with custom CA
+resp-tap proxy \
+  --listen 0.0.0.0:6380 \
+  --listen-tls-cert server.pem \
+  --listen-tls-key server.key \
+  --upstream 10.0.0.5:6379 \
+  --upstream-tls \
+  --upstream-ca ca.pem \
+  --connect-timeout-ms 3000 \
+  --idle-timeout-secs 300 \
+  --max-connections 2048
 
 # Targeted chaos / fault injection (zero overhead when flags are omitted)
 resp-tap proxy \
@@ -116,7 +143,8 @@ resp-tap proxy \
 
 | Key | Action |
 |---|---|
-| `Tab` / `Shift+Tab` / `1`–`6` | Switch tabs (`1:Overview`, `2:Hot Keys`, `3:Key Patterns`, `4:Big Values`, `5:Slow Commands`, `6:Live Stream`) |
+| `Tab` / `Shift+Tab` / `1`–`7` | Switch tabs (`1:Overview`, `2:Hot Keys`, `3:Patterns`, `4:Big Values`, `5:Slow`, `6:Live`, `7:Clients`) |
+| `s` | Cycle sort order (`count` / `latency` / `bytes` / `errors`) |
 | `Space` | Pause / resume live updates |
 | `/` | Filter current tab by command or key (`Enter`/`Esc` to apply) |
 | `r` | Reset all counters, histograms, and leaderboards |
@@ -124,7 +152,7 @@ resp-tap proxy \
 
 ### Embedded Standalone Dev Server (`standalone`)
 
-Supports Strings, TTL/`EXPIRE`/`PSETEX`, Hashes, Lists, Sets, Pub/Sub (RESP2 & RESP3 `>` Push), `MULTI/EXEC/DISCARD`, `HELLO 2|3`, `PING`, `INFO`, `SELECT`, `KEYS`, and `SCAN`:
+Supports Strings, TTL/`EXPIRE`/`PSETEX`, Hashes, Lists, Sets, Pub/Sub (RESP2 & RESP3 `>` Push), `MULTI/EXEC/DISCARD`, `CLIENT REPLY ON|OFF|SKIP`, `HELLO 2|3`, `PING`, `INFO`, `SELECT`, `KEYS`, and `SCAN`:
 
 ```bash
 resp-tap standalone --listen 127.0.0.1:6379 --tui
@@ -138,37 +166,47 @@ Replay recorded `.jsonl` traffic against staging, Valkey, Dragonfly, or Garnet a
 # Replay at original timing
 resp-tap replay traffic.jsonl --target 127.0.0.1:6379 --speed 1.0
 
-# Stress-replay at maximum speed across 8 concurrent connections
-resp-tap replay traffic.jsonl --target 127.0.0.1:6379 --speed 0 --concurrency 8
+# Safe read-only stress replay across 8 concurrent connections (skips SET/DEL/HSET/EVAL/etc.)
+resp-tap replay traffic.jsonl --target 127.0.0.1:6379 --speed 0 --concurrency 8 --read-only
 ```
 
-### Offline Analyzer (`analyze`)
+### Offline & Piped Analyzer (`analyze`)
 
-Modern, fast Rust successor to `redis-faina` supporting both `resp-tap` `.jsonl` recordings and raw `redis-cli MONITOR` logs:
+Modern, fast Rust successor to `redis-faina` supporting `resp-tap` `.jsonl` recordings, `redis-cli MONITOR` logs, and live `stdin` piping (`-`):
 
 ```bash
 # Analyze a resp-tap JSONL recording
 resp-tap analyze traffic.jsonl --format markdown --top 20
 
-# Analyze a redis-cli MONITOR dump
-redis-cli MONITOR > monitor.log
-resp-tap analyze monitor.log --from-monitor --format table --top 20
+# Analyze a redis-cli MONITOR dump or pipe directly from stdin
+redis-cli MONITOR | head -n 50000 | resp-tap analyze - --from-monitor --format table --top 20
+```
+
+### CI Regression Diff Gate (`diff`)
+
+Compare two `report.json` snapshots (e.g. Redis 7 vs Valkey 8 / Garnet migration, or PR before/after) and fail CI on P99 latency or error regressions:
+
+```bash
+resp-tap diff before.json after.json \
+  --format markdown \
+  --fail-on-p99-pct 20 \
+  --fail-on-error-increase
 ```
 
 ---
 
 ## Benchmarks
 
-Measured using the built-in reproducible benchmark (`cargo build --release`, `resp-tap bench --standalone`) on Windows 11, AMD EPYC 7763 64-Core Processor, 16 concurrent clients, 80% `GET` / 20% `SET`, 64-byte values, loopback TCP:
+Measured using the built-in reproducible benchmark (`cargo build --release`, `resp-tap bench --standalone`, v0.2.0 single-task zero-lock proxy) on Windows 11, AMD EPYC 7763 64-Core Processor, 16 concurrent clients, 80% `GET` / 20% `SET`, 64-byte values, loopback TCP:
 
 | Workload | Target | Throughput | P50 | P95 | P99 | Max |
 |---|---|---:|---:|---:|---:|---:|
-| 50,000 ops, `pipeline=1` | Direct (standalone) | 29,492 rps | 488 us | 959 us | 1.28 ms | 5.63 ms |
-| 50,000 ops, `pipeline=1` | **`resp-tap proxy`** | **14,733 rps** | **1.05 ms** | **1.50 ms** | **1.81 ms** | **4.33 ms** |
-| 100,000 ops, `pipeline=16` | Direct (standalone) | 447,520 rps | 512 us | 960 us | 1.40 ms | 2.08 ms |
-| 100,000 ops, `pipeline=16` | **`resp-tap proxy`** | **203,767 rps** | **1.18 ms** | **1.76 ms** | **2.62 ms** | **5.46 ms** |
+| 50,000 ops, `pipeline=1` | Direct (standalone) | 30,135 rps | 462 us | 1.00 ms | 1.51 ms | 4.38 ms |
+| 50,000 ops, `pipeline=1` | **`resp-tap proxy`** | **14,947 rps** | **993 us** | **1.66 ms** | **2.41 ms** | **4.98 ms** |
+| 100,000 ops, `pipeline=16` | Direct (standalone) | 401,030 rps | 548 us | 1.11 ms | 2.02 ms | 3.39 ms |
+| 100,000 ops, `pipeline=16` | **`resp-tap proxy`** | **203,033 rps** | **1.16 ms** | **1.96 ms** | **2.50 ms** | **3.90 ms** |
 
-> Both Direct and `resp-tap proxy` phases run with full zero-copy RESP2/RESP3 scanning, key-pattern normalization, Space-Saving Top-K hot-key tracking, big-value detection, and `HdrHistogram` percentile recording enabled on the proxy. Proxy P50 overhead is ~0.56–0.67 ms (dominated by the additional OS loopback TCP round-trip).
+> Both Direct and `resp-tap proxy` phases run with full zero-copy RESP2/RESP3 scanning, key-pattern normalization, Space-Saving Top-K hot-key tracking, cache hit/miss classification, big-value detection, per-client accounting, and `HdrHistogram` percentile recording enabled on the proxy. Proxy P50 overhead is ~0.53–0.61 ms (dominated by the additional OS loopback TCP round-trip), and `pipeline=16` P99 overhead is `+470 us`.
 
 ---
 

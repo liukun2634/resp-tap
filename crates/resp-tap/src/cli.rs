@@ -16,13 +16,15 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Start a transparent zero-copy RESP2/RESP3 diagnostic proxy
-    Proxy(ProxyArgs),
+    Proxy(Box<ProxyArgs>),
     /// Run an embedded lightweight RESP2/RESP3 dev server (zero Docker / zero Redis required)
     Standalone(StandaloneArgs),
     /// Replay recorded JSONL traffic against a target RESP server and compare latency/errors
     Replay(ReplayArgs),
-    /// Offline analyzer for JSONL traffic recordings or redis-cli MONITOR logs
+    /// Offline analyzer for JSONL traffic recordings or redis-cli MONITOR logs (use '-' for stdin)
     Analyze(AnalyzeArgs),
+    /// Compare two JSON diagnostic reports to detect latency, QPS, or error regressions in CI
+    Diff(DiffArgs),
     /// Built-in reproducible throughput & P50/P99 latency benchmark (Direct vs resp-tap proxy)
     Bench(BenchArgs),
 }
@@ -52,6 +54,50 @@ pub struct ProxyArgs {
     /// Record structured JSONL traffic to a file
     #[arg(long)]
     pub record: Option<PathBuf>,
+
+    /// Redact AUTH credentials and write command values in recorded JSONL traffic
+    #[arg(long, default_value_t = false)]
+    pub redact: bool,
+
+    /// Expose Prometheus /metrics and /healthz HTTP endpoint (e.g. 127.0.0.1:9121)
+    #[arg(long)]
+    pub metrics_listen: Option<String>,
+
+    /// Connect to upstream using TLS (rustls)
+    #[arg(long, default_value_t = false)]
+    pub upstream_tls: bool,
+
+    /// Custom TLS SNI hostname for upstream connection (defaults to upstream host)
+    #[arg(long)]
+    pub upstream_sni: Option<String>,
+
+    /// Custom PEM CA certificate file for verifying upstream TLS
+    #[arg(long)]
+    pub upstream_ca: Option<PathBuf>,
+
+    /// Skip upstream TLS certificate verification (development/testing only)
+    #[arg(long, default_value_t = false)]
+    pub upstream_insecure: bool,
+
+    /// Enable TLS on the proxy listener using this PEM certificate chain
+    #[arg(long)]
+    pub listen_tls_cert: Option<PathBuf>,
+
+    /// PEM private key matching --listen-tls-cert
+    #[arg(long)]
+    pub listen_tls_key: Option<PathBuf>,
+
+    /// Upstream TCP/TLS connect timeout in milliseconds
+    #[arg(long, default_value_t = 5000)]
+    pub connect_timeout_ms: u64,
+
+    /// Close idle client connections after N seconds (0 disables idle timeout)
+    #[arg(long, default_value_t = 0)]
+    pub idle_timeout_secs: u64,
+
+    /// Maximum concurrent proxied client connections
+    #[arg(long, default_value_t = 4096)]
+    pub max_connections: usize,
 
     /// Write a JSON diagnostic report on shutdown
     #[arg(long)]
@@ -117,6 +163,31 @@ pub struct ReplayArgs {
     /// Number of concurrent client connections for replay
     #[arg(long, default_value_t = 1)]
     pub concurrency: usize,
+
+    /// Skip mutating commands (SET/DEL/HSET/EVAL/etc.) for safe read-only replay
+    #[arg(long, default_value_t = false)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Parser)]
+pub struct DiffArgs {
+    /// Baseline JSON report produced by --report-json or `analyze --format json`
+    pub before: PathBuf,
+
+    /// Candidate JSON report to compare against baseline
+    pub after: PathBuf,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+
+    /// Exit with non-zero status if P99 latency increased by more than this percentage
+    #[arg(long)]
+    pub fail_on_p99_pct: Option<f64>,
+
+    /// Exit with non-zero status if total errors increased
+    #[arg(long, default_value_t = false)]
+    pub fail_on_error_increase: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

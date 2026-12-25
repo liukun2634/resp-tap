@@ -1,10 +1,15 @@
+#![forbid(unsafe_code)]
+
+pub mod diff;
 pub mod metrics;
 pub mod monitor;
 pub mod space_saving;
 
+pub use diff::{CommandDelta, PatternDelta, SnapshotDiff, diff_snapshots};
 pub use metrics::{
-    AnalyticsConfig, AnalyticsEngine, AnalyticsSnapshot, BigValueEntry, CommandSummary,
-    HotKeySummary, PatternSummary, SlowCommandEntry, TelemetryEvent,
+    AnalyticsConfig, AnalyticsEngine, AnalyticsSnapshot, BigValueEntry, ClientSummary,
+    CommandSummary, ErrorKindSummary, HotKeySummary, PatternSummary, SlowCommandEntry,
+    TelemetryEvent,
 };
 pub use monitor::parse_monitor_line;
 pub use space_saving::{SpaceSaving, SpaceSavingEntry};
@@ -41,6 +46,8 @@ mod tests {
                 resp_bytes: 64,
                 latency_us: 200,
                 is_error: false,
+                error_kind: None,
+                cache_hit: Some(true),
             });
             if i % 20 == 0 {
                 engine.record(TelemetryEvent {
@@ -54,6 +61,8 @@ mod tests {
                     resp_bytes: 128,
                     latency_us: 150,
                     is_error: false,
+                    error_kind: None,
+                    cache_hit: Some(true),
                 });
             }
             if i % 40 == 0 {
@@ -68,6 +77,8 @@ mod tests {
                     resp_bytes: 4096,
                     latency_us: 8_000,
                     is_error: false,
+                    error_kind: None,
+                    cache_hit: None,
                 });
             }
         }
@@ -106,6 +117,12 @@ mod tests {
                 resp_bytes: 5,
                 latency_us: i,
                 is_error: i % 100 == 0,
+                error_kind: if i % 100 == 0 {
+                    Some("WRONGTYPE".into())
+                } else {
+                    None
+                },
+                cache_hit: None,
             });
         }
 
@@ -139,5 +156,60 @@ mod tests {
 
         assert!(parse_monitor_line("OK").is_none());
         assert!(parse_monitor_line("").is_none());
+    }
+
+    #[test]
+    fn cache_hit_rate_error_kinds_clients_and_snapshot_diff() {
+        let mut before_eng = AnalyticsEngine::new(AnalyticsConfig::default());
+        let mut after_eng = AnalyticsEngine::new(AnalyticsConfig::default());
+        let base = 1_700_000_000_000_000u64;
+
+        for i in 0..10u64 {
+            before_eng.record(TelemetryEvent {
+                timestamp_us: base + i * 1000,
+                client_id: 1,
+                db: 0,
+                cmd: "GET".into(),
+                key: Some(format!("user:{i}")),
+                pattern: Some("user:{id}".into()),
+                req_bytes: 20,
+                resp_bytes: 30,
+                latency_us: 200,
+                is_error: false,
+                error_kind: None,
+                cache_hit: Some(i < 8), // 80% hit rate
+            });
+            after_eng.record(TelemetryEvent {
+                timestamp_us: base + i * 1000,
+                client_id: if i % 2 == 0 { 1 } else { 2 },
+                db: 1,
+                cmd: "GET".into(),
+                key: Some(format!("user:{i}")),
+                pattern: Some("user:{id}".into()),
+                req_bytes: 20,
+                resp_bytes: 30,
+                latency_us: 400, // 2x slower
+                is_error: i == 9,
+                error_kind: if i == 9 { Some("MOVED".into()) } else { None },
+                cache_hit: if i == 9 { None } else { Some(i < 5) },
+            });
+        }
+
+        let b_snap = before_eng.snapshot(1, 0, 10);
+        let a_snap = after_eng.snapshot(2, 0, 10);
+
+        assert_eq!(b_snap.cache_hits, 8);
+        assert_eq!(b_snap.cache_misses, 2);
+        assert!((b_snap.cache_hit_rate_pct.unwrap() - 80.0).abs() < 0.01);
+        assert_eq!(a_snap.error_kinds[0].kind, "MOVED");
+        assert_eq!(a_snap.error_kinds[0].count, 1);
+        assert_eq!(a_snap.clients.len(), 2);
+
+        let diff = diff_snapshots(&b_snap, &a_snap);
+        assert!(diff.p99_delta_pct > 90.0);
+        assert_eq!(diff.before_errors, 0);
+        assert_eq!(diff.after_errors, 1);
+        assert_eq!(diff.command_deltas[0].cmd, "GET");
+        assert_eq!(diff.pattern_deltas[0].pattern, "user:{id}");
     }
 }

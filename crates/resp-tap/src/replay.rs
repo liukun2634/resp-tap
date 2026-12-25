@@ -19,6 +19,7 @@ use crate::report::format_us;
 #[derive(Debug, Clone)]
 pub struct ReplaySummary {
     pub total_replayed: u64,
+    pub skipped_writes: u64,
     pub elapsed_secs: f64,
     pub replayed_qps: f64,
     pub orig_errors: u64,
@@ -38,6 +39,7 @@ pub async fn run_replay(args: &ReplayArgs) -> Result<ReplaySummary> {
     let reader = BufReader::new(file);
 
     let mut records = Vec::new();
+    let mut skipped_writes = 0u64;
     let mut orig_hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
     let mut orig_errors = 0u64;
 
@@ -49,6 +51,10 @@ pub async fn run_replay(args: &ReplayArgs) -> Result<ReplaySummary> {
         }
         let rec: TrafficRecord = serde_json::from_str(trimmed)
             .with_context(|| format!("invalid JSONL line in {}", args.file.display()))?;
+        if args.read_only && resp_codec::is_mutating_command(&rec.cmd) {
+            skipped_writes += 1;
+            continue;
+        }
         if rec.is_error {
             orig_errors += 1;
         }
@@ -57,7 +63,7 @@ pub async fn run_replay(args: &ReplayArgs) -> Result<ReplaySummary> {
     }
 
     if records.is_empty() {
-        bail!("recording file contains zero records");
+        bail!("recording file contains zero replayable records (skipped_writes={skipped_writes})");
     }
 
     let concurrency = args.concurrency.max(1).min(records.len());
@@ -144,6 +150,7 @@ pub async fn run_replay(args: &ReplayArgs) -> Result<ReplaySummary> {
     let total = records.len() as u64;
     let summary = ReplaySummary {
         total_replayed: total,
+        skipped_writes,
         elapsed_secs,
         replayed_qps: total as f64 / elapsed_secs,
         orig_errors,
@@ -163,8 +170,8 @@ pub async fn run_replay(args: &ReplayArgs) -> Result<ReplaySummary> {
 pub fn print_replay_summary(summary: &ReplaySummary, target: &str) {
     println!("=== resp-tap Replay Summary ===");
     println!(
-        "Target: {target} | Replayed: {} commands in {:.2}s ({:.0} ops/sec)",
-        summary.total_replayed, summary.elapsed_secs, summary.replayed_qps
+        "Target: {target} | Replayed: {} commands (skipped writes: {}) in {:.2}s ({:.0} ops/sec)",
+        summary.total_replayed, summary.skipped_writes, summary.elapsed_secs, summary.replayed_qps
     );
     println!(
         "{:<12} {:>12} {:>12} {:>12}",

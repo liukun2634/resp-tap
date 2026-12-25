@@ -1,16 +1,18 @@
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use resp_analytics::AnalyticsConfig;
 use resp_codec::{RespFrame, ScanConfig, parse_frame};
 use resp_tap::analyze::{format_analysis, run_analyze};
 use resp_tap::bench::run_bench;
-use resp_tap::cli::{AnalyzeArgs, BenchArgs, OutputFormat, ReplayArgs};
+use resp_tap::cli::{AnalyzeArgs, BenchArgs, DiffArgs, OutputFormat, ReplayArgs};
+use resp_tap::diff_cmd::run_diff;
+use resp_tap::metrics_http::spawn_metrics_server;
 use resp_tap::proxy::{FaultConfig, ProxyConfig, spawn_proxy};
 use resp_tap::recorder::RecorderHandle;
 use resp_tap::replay::run_replay;
 use resp_tap::report::write_reports;
 use resp_tap::standalone::spawn_standalone;
+use resp_tap::tls::{ListenerTlsConfig, UpstreamTlsConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -40,13 +42,7 @@ async fn read_frame(stream: &mut TcpStream, buf: &mut BytesMut) -> RespFrame {
 async fn proxy_pipelining_transactions_and_analytics() {
     let srv = spawn_standalone("127.0.0.1:0", None).await.unwrap();
     let proxy = spawn_proxy(
-        ProxyConfig {
-            listen_addr: "127.0.0.1:0".into(),
-            upstream_addr: srv.addr.to_string(),
-            analytics: AnalyticsConfig::default(),
-            fault: FaultConfig::default(),
-            capture_raw: false,
-        },
+        ProxyConfig::simple("127.0.0.1:0".into(), srv.addr.to_string()),
         None,
     )
     .await
@@ -139,13 +135,7 @@ async fn proxy_pipelining_transactions_and_analytics() {
 async fn proxy_pubsub_and_resp3_push_preserve_pairing() {
     let srv = spawn_standalone("127.0.0.1:0", None).await.unwrap();
     let proxy = spawn_proxy(
-        ProxyConfig {
-            listen_addr: "127.0.0.1:0".into(),
-            upstream_addr: srv.addr.to_string(),
-            analytics: AnalyticsConfig::default(),
-            fault: FaultConfig::default(),
-            capture_raw: false,
-        },
+        ProxyConfig::simple("127.0.0.1:0".into(), srv.addr.to_string()),
         None,
     )
     .await
@@ -212,23 +202,14 @@ async fn proxy_pubsub_and_resp3_push_preserve_pairing() {
 #[tokio::test]
 async fn proxy_fault_injection_latency_and_prefix_errors() {
     let srv = spawn_standalone("127.0.0.1:0", None).await.unwrap();
-    let proxy = spawn_proxy(
-        ProxyConfig {
-            listen_addr: "127.0.0.1:0".into(),
-            upstream_addr: srv.addr.to_string(),
-            analytics: AnalyticsConfig::default(),
-            fault: FaultConfig {
-                latency_ms: 25,
-                jitter_ms: 5,
-                error_rate: 1.0,
-                key_prefix: Some("chaos:".into()),
-            },
-            capture_raw: false,
-        },
-        None,
-    )
-    .await
-    .unwrap();
+    let mut cfg = ProxyConfig::simple("127.0.0.1:0".into(), srv.addr.to_string());
+    cfg.fault = FaultConfig {
+        latency_ms: 25,
+        jitter_ms: 5,
+        error_rate: 1.0,
+        key_prefix: Some("chaos:".into()),
+    };
+    let proxy = spawn_proxy(cfg, None).await.unwrap();
 
     let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
     let mut rbuf = BytesMut::new();
@@ -330,18 +311,9 @@ async fn record_replay_analyze_and_reports_end_to_end() {
     // 1. Record traffic through proxy
     let srv1 = spawn_standalone("127.0.0.1:0", None).await.unwrap();
     let recorder = RecorderHandle::spawn(jsonl_path.clone()).unwrap();
-    let proxy = spawn_proxy(
-        ProxyConfig {
-            listen_addr: "127.0.0.1:0".into(),
-            upstream_addr: srv1.addr.to_string(),
-            analytics: AnalyticsConfig::default(),
-            fault: FaultConfig::default(),
-            capture_raw: true,
-        },
-        Some(recorder.sender()),
-    )
-    .await
-    .unwrap();
+    let mut cfg = ProxyConfig::simple("127.0.0.1:0".into(), srv1.addr.to_string());
+    cfg.capture_raw = true;
+    let proxy = spawn_proxy(cfg, Some(recorder.sender())).await.unwrap();
 
     let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
     let mut rbuf = BytesMut::new();
@@ -388,6 +360,7 @@ async fn record_replay_analyze_and_reports_end_to_end() {
         target: srv2.addr.to_string(),
         speed: 0.0,
         concurrency: 2,
+        read_only: false,
     })
     .await
     .unwrap();
@@ -452,4 +425,233 @@ async fn built_in_bench_standalone_runs_cleanly() {
     let proxy = report.proxy.expect("standalone bench includes proxy phase");
     assert_eq!(proxy.total_requests, 400);
     assert!(proxy.ops_per_sec > 0.0);
+}
+
+#[tokio::test]
+async fn tls_listener_and_upstream_tls_chain_end_to_end() {
+    let tmp_dir = std::env::temp_dir().join(format!("resp-tap-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Generate a self-signed cert valid for localhost + 127.0.0.1
+    let cert_pair =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .unwrap();
+    let cert_path = tmp_dir.join("server.pem");
+    let key_path = tmp_dir.join("server.key");
+    std::fs::write(&cert_path, cert_pair.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert_pair.key_pair.serialize_pem()).unwrap();
+
+    let srv = spawn_standalone("127.0.0.1:0", None).await.unwrap();
+
+    // Inner proxy terminates TLS (acts as a TLS-enabled upstream Redis)
+    let mut tls_upstream_cfg = ProxyConfig::simple("127.0.0.1:0".into(), srv.addr.to_string());
+    tls_upstream_cfg.listener_tls = ListenerTlsConfig {
+        cert_path: Some(cert_path.clone()),
+        key_path: Some(key_path.clone()),
+    };
+    let tls_upstream = spawn_proxy(tls_upstream_cfg, None).await.unwrap();
+
+    // Outer proxy connects to tls_upstream over rustls using custom CA cert verification
+    let mut outer_cfg = ProxyConfig::simple("127.0.0.1:0".into(), tls_upstream.addr().to_string());
+    outer_cfg.upstream_tls = UpstreamTlsConfig {
+        enabled: true,
+        sni: Some("localhost".to_owned()),
+        ca_cert: Some(cert_path.clone()),
+        insecure_skip_verify: false,
+    };
+    let outer_proxy = spawn_proxy(outer_cfg, None).await.unwrap();
+
+    let mut client = TcpStream::connect(outer_proxy.addr()).await.unwrap();
+    let mut rbuf = BytesMut::new();
+    client
+        .write_all(&encode_cmd(&["SET", "tls:key", "encrypted-ok"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_frame(&mut client, &mut rbuf).await,
+        RespFrame::SimpleString(Bytes::from_static(b"OK"))
+    );
+    client
+        .write_all(&encode_cmd(&["GET", "tls:key"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_frame(&mut client, &mut rbuf).await,
+        RespFrame::BulkString(Bytes::from_static(b"encrypted-ok"))
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let snap = outer_proxy.runtime.snapshot(10);
+    assert_eq!(snap.total_commands, 2);
+    assert_eq!(snap.cache_hits, 1);
+
+    drop(client);
+    outer_proxy.shutdown().await;
+    tls_upstream.shutdown().await;
+    srv.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn client_reply_off_hit_miss_error_kinds_and_prometheus_metrics() {
+    let srv = spawn_standalone("127.0.0.1:0", None).await.unwrap();
+    let proxy = spawn_proxy(
+        ProxyConfig::simple("127.0.0.1:0".into(), srv.addr.to_string()),
+        None,
+    )
+    .await
+    .unwrap();
+    let metrics_srv = spawn_metrics_server("127.0.0.1:0", proxy.runtime.clone(), 10)
+        .await
+        .unwrap();
+
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    let mut rbuf = BytesMut::new();
+
+    // Suppress replies with CLIENT REPLY OFF, write key, re-enable with CLIENT REPLY ON
+    let mut batch = BytesMut::new();
+    batch.extend_from_slice(&encode_cmd(&["CLIENT", "REPLY", "OFF"]));
+    batch.extend_from_slice(&encode_cmd(&["SET", "item:1", "hello"]));
+    batch.extend_from_slice(&encode_cmd(&["CLIENT", "REPLY", "ON"]));
+    batch.extend_from_slice(&encode_cmd(&["GET", "item:1"])); // hit
+    batch.extend_from_slice(&encode_cmd(&["GET", "item:999"])); // miss
+    batch.extend_from_slice(&encode_cmd(&["HGET", "item:1", "f"])); // WRONGTYPE
+    client.write_all(&batch).await.unwrap();
+
+    assert_eq!(
+        read_frame(&mut client, &mut rbuf).await,
+        RespFrame::SimpleString(Bytes::from_static(b"OK"))
+    );
+    assert_eq!(
+        read_frame(&mut client, &mut rbuf).await,
+        RespFrame::BulkString(Bytes::from_static(b"hello"))
+    );
+    assert_eq!(read_frame(&mut client, &mut rbuf).await, RespFrame::Null);
+    assert!(matches!(
+        read_frame(&mut client, &mut rbuf).await,
+        RespFrame::SimpleError(_)
+    ));
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap = proxy.runtime.snapshot(10);
+    assert_eq!(snap.cache_hits, 1);
+    assert_eq!(snap.cache_misses, 1);
+    assert!((snap.cache_hit_rate_pct.unwrap() - 50.0).abs() < 0.01);
+    assert_eq!(snap.error_kinds[0].kind, "WRONGTYPE");
+    assert_eq!(snap.clients.len(), 1);
+
+    // Scrape Prometheus /metrics endpoint
+    let mut http = TcpStream::connect(metrics_srv.addr).await.unwrap();
+    http.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp_text = String::new();
+    http.read_to_string(&mut resp_text).await.unwrap();
+    assert!(resp_text.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp_text.contains("resp_tap_cache_lookups_total{result=\"hit\"} 1"));
+    assert!(resp_text.contains("resp_tap_cache_lookups_total{result=\"miss\"} 1"));
+    assert!(resp_text.contains("resp_tap_error_kind_total{kind=\"WRONGTYPE\"} 1"));
+
+    drop(client);
+    metrics_srv.shutdown().await;
+    proxy.shutdown().await;
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn redacted_recording_readonly_replay_and_diff_regression_gate() {
+    let tmp_dir = std::env::temp_dir().join(format!("resp-tap-v02-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let rec_path = tmp_dir.join("redacted.jsonl");
+    let before_json = tmp_dir.join("before.json");
+    let after_json = tmp_dir.join("after.json");
+
+    let srv1 = spawn_standalone("127.0.0.1:0", None).await.unwrap();
+    let recorder = RecorderHandle::spawn(rec_path.clone()).unwrap();
+    let mut cfg = ProxyConfig::simple("127.0.0.1:0".into(), srv1.addr.to_string());
+    cfg.capture_raw = true;
+    cfg.redact = true;
+    let proxy = spawn_proxy(cfg, Some(recorder.sender())).await.unwrap();
+
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    let mut rbuf = BytesMut::new();
+    client
+        .write_all(&encode_cmd(&["AUTH", "super-secret-pass"]))
+        .await
+        .unwrap();
+    let _ = read_frame(&mut client, &mut rbuf).await;
+    client
+        .write_all(&encode_cmd(&["SET", "user:7:secret", "my-private-ssn"]))
+        .await
+        .unwrap();
+    let _ = read_frame(&mut client, &mut rbuf).await;
+    client
+        .write_all(&encode_cmd(&["GET", "user:7:secret"]))
+        .await
+        .unwrap();
+    let _ = read_frame(&mut client, &mut rbuf).await;
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap1 = proxy.runtime.snapshot(10);
+    write_reports(&snap1, Some(&before_json), None).unwrap();
+
+    // Synthesize a regressed candidate report (10x P99 + extra error)
+    let mut snap2 = snap1.clone();
+    snap2.p99_us = snap1.p99_us.max(100) * 10;
+    snap2.total_errors += 2;
+    write_reports(&snap2, Some(&after_json), None).unwrap();
+
+    drop(client);
+    proxy.shutdown().await;
+    recorder.finish().await.unwrap();
+    srv1.shutdown().await;
+
+    // Verify secrets & values never hit disk in raw_cmd_b64
+    let raw_jsonl = std::fs::read_to_string(&rec_path).unwrap();
+    assert!(!raw_jsonl.contains("super-secret-pass"));
+    assert!(!raw_jsonl.contains("my-private-ssn"));
+    for line in raw_jsonl.lines() {
+        let rec: resp_tap::recorder::TrafficRecord = serde_json::from_str(line).unwrap();
+        let decoded = String::from_utf8_lossy(&rec.decode_raw_cmd().unwrap()).into_owned();
+        assert!(!decoded.contains("super-secret-pass"));
+        assert!(!decoded.contains("my-private-ssn"));
+    }
+
+    // Verify replay --read-only skips SET and only replays AUTH + GET
+    let srv2 = spawn_standalone("127.0.0.1:0", None).await.unwrap();
+    let rep = run_replay(&ReplayArgs {
+        file: rec_path.clone(),
+        target: srv2.addr.to_string(),
+        speed: 0.0,
+        concurrency: 1,
+        read_only: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(rep.skipped_writes, 1);
+    assert_eq!(rep.total_replayed, 2);
+
+    // Verify srv2 did NOT receive the SET write
+    let mut c2 = TcpStream::connect(srv2.addr).await.unwrap();
+    let mut b2 = BytesMut::new();
+    c2.write_all(&encode_cmd(&["GET", "user:7:secret"]))
+        .await
+        .unwrap();
+    assert_eq!(read_frame(&mut c2, &mut b2).await, RespFrame::Null);
+    drop(c2);
+    srv2.shutdown().await;
+
+    // Verify diff regression gate triggers on both P99 and error increase
+    let diff_out = run_diff(&DiffArgs {
+        before: before_json,
+        after: after_json,
+        format: OutputFormat::Markdown,
+        fail_on_p99_pct: Some(50.0),
+        fail_on_error_increase: true,
+    })
+    .unwrap();
+    assert_eq!(diff_out.regression_reasons.len(), 2);
+    assert!(diff_out.rendered.contains("# resp-tap Report Diff"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

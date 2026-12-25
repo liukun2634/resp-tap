@@ -4,13 +4,12 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use bytes::BytesMut;
 use hdrhistogram::Histogram;
-use resp_analytics::AnalyticsConfig;
 use resp_codec::{ScanConfig, ScanStatus, scan_frame};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::cli::BenchArgs;
-use crate::proxy::{FaultConfig, ProxyConfig, spawn_proxy};
+use crate::proxy::{ProxyConfig, spawn_proxy};
 use crate::report::format_us;
 use crate::standalone::spawn_standalone;
 
@@ -48,13 +47,7 @@ pub async fn run_bench(args: &BenchArgs) -> Result<BenchReport> {
         let srv = spawn_standalone("127.0.0.1:0", None).await?;
         let srv_addr = srv.addr.to_string();
         let prx = spawn_proxy(
-            ProxyConfig {
-                listen_addr: "127.0.0.1:0".to_owned(),
-                upstream_addr: srv_addr.clone(),
-                analytics: AnalyticsConfig::default(),
-                fault: FaultConfig::default(),
-                capture_raw: false,
-            },
+            ProxyConfig::simple("127.0.0.1:0".to_owned(), srv_addr.clone()),
             None,
         )
         .await?;
